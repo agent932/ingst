@@ -1,0 +1,55 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  interface:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  # Mac and Windows only: those are the platforms Ingst ships on, and each has
+  # its own card detection and free-space code that no other machine compiles.
+  engine:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      # Tauri embeds the built interface, so it has to exist first.
+      - run: npm run build
+      - name: Test the ingest engine
+        working-directory: src-tauri
+        run: cargo test --locked
+      # Without signing secrets, so a failure here is the build itself. The
+      # v0.2.0 release failed at this step with nothing earlier to catch it.
+      - name: Build the app
+        run: npm run tauri build -- --no-bundle
