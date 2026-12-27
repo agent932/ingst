@@ -32,6 +32,20 @@ fn sidecar_path(name: &str) -> std::path::PathBuf {
     })
 }
 
+/// A command that does not flash a console window on Windows, where launching
+/// a console program from a windowed app opens one for every file scanned.
+pub fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 pub fn ffprobe_path() -> std::path::PathBuf {
     sidecar_path("ffprobe")
 }
@@ -47,7 +61,7 @@ pub fn ffmpeg_path() -> std::path::PathBuf {
 /// is the point: both leave the app without video metadata or thumbnails, and
 /// both used to do so with no indication of why.
 pub fn sidecar_works(name: &str) -> bool {
-    std::process::Command::new(sidecar_path(name))
+    quiet_command(sidecar_path(name))
         .arg("-version")
         .output()
         .map(|out| out.status.success())

@@ -1,9 +1,11 @@
-use crate::{IngestOperation, IngestOptions, IngestPlan, ScannedFile, SourcePath};
-use crate::ingest::scanner;
+use crate::{
+    IngestOperation, IngestOptions, IngestPlan, LeftOutFile, LeftOutReason, ScannedFile, SourcePath,
+};
+use crate::ingest::{formats, scanner};
 use crate::ingest::logging;
 use crate::utils::hashing;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub async fn build_plan(
     sources: Vec<SourcePath>,
@@ -17,6 +19,9 @@ pub async fn build_plan(
     }).await.map_err(|e| e.to_string())?
 }
 
+/// Files that belong to a clip and must travel with it.
+const SIDECAR_EXTENSIONS: &[&str] = &["xmp", "srt", "lut", "xml", "edl"];
+
 pub fn build_plan_sync(
     sources: Vec<SourcePath>,
     options: &IngestOptions,
@@ -25,17 +30,19 @@ pub fn build_plan_sync(
     // file whose own metadata has no device name can fall back to the card or
     // folder it was read from.
     let mut all_files: Vec<(ScannedFile, String)> = Vec::new();
+    let mut left_out: Vec<(LeftOutFile, String)> = Vec::new();
+
+    let dest_root = Path::new(&options.dest_root);
 
     for source in &sources {
-        let result = scanner::scan_directory_sync(source)?;
+        let result = scanner::scan_directory_except(source, Some(dest_root))?;
         let source_label = if source.label.trim().is_empty() {
             scanner::get_source_label(&source.path)
         } else {
             source.label.clone()
         };
-        all_files.extend(
-            result.files.into_iter().map(|f| (f, source_label.clone())),
-        );
+        all_files.extend(result.files.into_iter().map(|f| (f, source_label.clone())));
+        left_out.extend(result.left_out.into_iter().map(|f| (f, source_label.clone())));
     }
 
     // Many cameras write a device name onto stills but nothing onto video —
@@ -45,41 +52,145 @@ pub fn build_plan_sync(
     // between the camera name and the card name.
     let dir_device = infer_device_by_directory(&all_files);
 
-    let dest_root = Path::new(&options.dest_root);
-
-    let mut operations: Vec<IngestOperation> = Vec::new();
-    let mut seen_hashes: HashMap<String, logging::IndexEntry> = HashMap::new();
-    let mut duplicate_count = 0;
-
-    // Destination paths already handed out during this plan. Without this, two
-    // source files with the same name landing in the same folder would both be
-    // assigned the same destination and the second would overwrite the first —
-    // `resolve_collision` alone can only see files already on disk.
-    let mut claimed: HashSet<String> = HashSet::new();
-
-    // Load existing hashes from previous ingest logs for true idempotency
-    if options.skip_duplicates {
-        seen_hashes = logging::load_existing_hashes(&options.dest_root);
-    }
-
     // A forced date replaces what the files claim, for cameras whose clock is
     // wrong. Validated once here rather than per file: a value that is not a
     // real year and month is ignored outright, so a bad override can never
     // produce a nonsense folder.
-    let forced = options
+    let forced_date = options
         .force_date
-        .as_deref()
+        .clone()
         .filter(|d| parse_year_month(d).is_some());
 
-    if options.force_date.is_some() && forced.is_none() {
+    if options.force_date.is_some() && forced_date.is_none() {
         log::warn!(
             "Ignoring unusable force_date {:?}; filing by each file's own date instead",
             options.force_date
         );
     }
 
+    // Companions are matched against names the scan really saw rather than by
+    // probing constructed ones. Probing was wrong twice over on case-insensitive
+    // filesystems (APFS, NTFS, exFAT): `A001.xmp` and `A001.XMP` both reported
+    // as existing, so every sidecar was planned twice; and building the name
+    // from a lower-cased stem broke the pairing an NLE relies on.
+    let mut sidecars: HashMap<PathBuf, Vec<LeftOutFile>> = HashMap::new();
+    for (file, _) in &left_out {
+        let path = Path::new(&file.path);
+        let is_sidecar = file.reason == LeftOutReason::Unrecognised
+            && SIDECAR_EXTENSIONS.contains(&formats::extension_of(path).as_str());
+        if let (true, Some(parent)) = (is_sidecar, path.parent()) {
+            sidecars.entry(parent.to_path_buf()).or_default().push(file.clone());
+        }
+    }
+
+    let mut planner = Planner {
+        options,
+        dest_root,
+        forced_date,
+        dir_device,
+        // Hashes from previous ingests, so re-reading a card is idempotent.
+        seen_hashes: if options.skip_duplicates {
+            logging::load_existing_hashes(&options.dest_root)
+        } else {
+            HashMap::new()
+        },
+        planned_here: HashMap::new(),
+        claimed: HashSet::new(),
+        operations: Vec::new(),
+        unreadable: Vec::new(),
+    };
+
+    let mut paired: HashSet<String> = HashSet::new();
     for (file, source_label) in &all_files {
-        let capture_date = match forced {
+        let clip = match planner.add_file(file, source_label) {
+            Some(op) => op,
+            None => continue,
+        };
+
+        // Straight after the clip, not at the end of the plan, so stopping an
+        // ingest part-way cannot leave every companion behind. And for clips
+        // that are already in the library too, so one that was missed by an
+        // interrupted run is picked up by the next.
+        let source = Path::new(&file.path);
+        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+        let nearby = source.parent().and_then(|p| sidecars.get(p));
+        for sidecar in nearby.into_iter().flatten() {
+            if is_sidecar_of(Path::new(&sidecar.path), &stem) && paired.insert(sidecar.path.clone())
+            {
+                planner.add_sidecar(sidecar, &stem, &clip);
+            }
+        }
+    }
+
+    left_out.retain(|(file, _)| !paired.contains(&file.path));
+
+    if options.include_unrecognised {
+        let (unreadable, wanted): (Vec<_>, Vec<_>) = left_out
+            .into_iter()
+            .partition(|(file, _)| file.reason == LeftOutReason::Unreadable);
+        left_out = unreadable;
+        for (file, source_label) in wanted {
+            match describe_unrecognised(&file) {
+                Ok(described) => {
+                    planner.add_file(&described, &source_label);
+                }
+                Err(e) => {
+                    log::warn!("Could not read {}: {}", file.path, e);
+                    planner.unreadable.push(LeftOutFile { reason: LeftOutReason::Unreadable, ..file });
+                }
+            }
+        }
+    }
+
+    let mut left_out: Vec<LeftOutFile> = left_out.into_iter().map(|(file, _)| file).collect();
+    left_out.append(&mut planner.unreadable);
+
+    let operations = planner.operations;
+    let transfers = || operations.iter().filter(|o| o.action != "skip");
+    let total_files = transfers().count();
+    let total_size: u64 = transfers().map(|o| o.size).sum();
+    let duplicate_count = operations.len() - total_files;
+
+    log::info!(
+        "Built plan: {} operations, {} total size, {} duplicates, {} left out",
+        operations.len(),
+        total_size,
+        duplicate_count,
+        left_out.len()
+    );
+
+    Ok(IngestPlan {
+        operations,
+        total_files,
+        total_size,
+        duplicate_count,
+        left_out,
+    })
+}
+
+/// State carried from file to file while a plan is built.
+struct Planner<'a> {
+    options: &'a IngestOptions,
+    dest_root: &'a Path,
+    forced_date: Option<String>,
+    dir_device: HashMap<String, String>,
+    seen_hashes: HashMap<String, logging::IndexEntry>,
+    /// Source path to destination, for files this plan is about to write. A
+    /// duplicate of one of these is in the library only once it has been copied.
+    planned_here: HashMap<String, String>,
+    /// Destination paths already handed out during this plan. Without this, two
+    /// source files with the same name landing in the same folder would both be
+    /// assigned the same destination and the second would overwrite the first —
+    /// `resolve_collision` alone can only see files already on disk.
+    claimed: HashSet<String>,
+    operations: Vec<IngestOperation>,
+    unreadable: Vec<LeftOutFile>,
+}
+
+impl Planner<'_> {
+    /// Plan one file, returning its operation, or `None` if it was not planned.
+    fn add_file(&mut self, file: &ScannedFile, source_label: &str) -> Option<IngestOperation> {
+        let capture_date = match &self.forced_date {
             // Midday, so the stored timestamp cannot land on a neighbouring
             // day if anything downstream shifts it by a timezone.
             Some(d) => Some(format!("{}T12:00:00", d)),
@@ -91,11 +202,11 @@ pub fn build_plan_sync(
             .or_else(|| {
                 Path::new(&file.path)
                     .parent()
-                    .and_then(|p| dir_device.get(p.to_string_lossy().as_ref()).cloned())
+                    .and_then(|p| self.dir_device.get(p.to_string_lossy().as_ref()).cloned())
             })
-            .unwrap_or_else(|| source_label.clone());
+            .unwrap_or_else(|| source_label.to_string());
         let device_name = sanitize_device_name(&device_name);
-        
+
         // A date that can't be read is filed under a folder a user can recognise
         // and go looking through, rather than under whatever the string happened
         // to start with.
@@ -105,165 +216,182 @@ pub fn build_plan_sync(
             .or_else(|| parse_year_month(&file.modified))
             .unwrap_or_else(|| ("UnknownDate".to_string(), "UnknownMonth".to_string()));
 
-        let dest_dir = dest_root
-            .join(&year)
-            .join(&month)
-            .join(&device_name);
+        let dest_dir = self.dest_root.join(&year).join(&month).join(&device_name);
 
         // Guard: reject any path that escapes dest_root after joining.
-        if !dest_dir.starts_with(dest_root) {
+        if !dest_dir.starts_with(self.dest_root) {
             log::warn!("Skipping file with unsafe dest path: {:?}", dest_dir);
-            continue;
+            self.leave_out(file);
+            return None;
         }
 
-        let dest_path = resolve_collision(&dest_dir, &file.name, &mut claimed);
-        
-        let hash = if options.skip_duplicates {
-            Some(hashing::fast_hash(&file.path, file.size)?)
+        let hash = if self.options.skip_duplicates {
+            match hashing::fast_hash(&file.path, file.size) {
+                Ok(h) => Some(h),
+                // One bad file used to abort the plan, so a single damaged clip
+                // kept everything else on the card from being ingested.
+                Err(e) => {
+                    log::warn!("Could not read {}: {}", file.path, e);
+                    self.leave_out(file);
+                    return None;
+                }
+            }
         } else {
             None
         };
-        
-        let action = if options.skip_duplicates {
-            if let Some(ref hash_val) = hash {
-                match seen_hashes.get(hash_val) {
-                    Some(known) if is_confirmed_duplicate(&file.path, known) => {
-                        duplicate_count += 1;
-                        "skip".to_string()
-                    }
-                    _ => {
-                        seen_hashes.insert(
-                            hash_val.clone(),
-                            logging::IndexEntry {
-                                path: file.path.clone(),
-                                full_hash: None,
-                            },
-                        );
-                        options.operation.clone()
-                    }
+
+        // Where the library already holds these exact bytes, if it does.
+        let existing = hash
+            .as_ref()
+            .and_then(|h| self.seen_hashes.get(h))
+            .filter(|known| is_confirmed_duplicate(&file.path, known))
+            .map(|known| {
+                self.planned_here
+                    .get(&known.path)
+                    .cloned()
+                    .unwrap_or_else(|| known.path.clone())
+            });
+
+        let (action, dest_path) = match existing {
+            Some(path) => ("skip".to_string(), path),
+            None => {
+                let dest = resolve_collision(&dest_dir, &file.name, &mut self.claimed)
+                    .to_string_lossy()
+                    .to_string();
+                if let Some(h) = &hash {
+                    self.seen_hashes.insert(
+                        h.clone(),
+                        logging::IndexEntry { path: file.path.clone(), full_hash: None },
+                    );
+                    self.planned_here.insert(file.path.clone(), dest.clone());
                 }
-            } else {
-                options.operation.clone()
+                (self.options.operation.clone(), dest)
             }
-        } else {
-            options.operation.clone()
         };
-        
-        operations.push(IngestOperation {
+
+        let operation = IngestOperation {
             source_path: file.path.clone(),
-            dest_path: dest_path.to_string_lossy().to_string(),
+            dest_path,
             action,
             size: file.size,
             capture_date,
             device_name,
             hash,
+        };
+        self.operations.push(operation.clone());
+        Some(operation)
+    }
+
+    /// Plan a companion file into the folder its clip is in.
+    fn add_sidecar(&mut self, sidecar: &LeftOutFile, clip_stem: &str, clip: &IngestOperation) {
+        let source = Path::new(&sidecar.path);
+        let clip_dest = Path::new(&clip.dest_path);
+        let dest_dir = clip_dest.parent().unwrap_or(self.dest_root);
+        let file_name = source.file_name().unwrap_or_default().to_string_lossy();
+
+        // An NLE pairs the two by name, so a clip that had to be renamed takes
+        // its companions with it. Otherwise the on-disk name is kept exactly.
+        let dest_stem = clip_dest.file_stem().unwrap_or_default().to_string_lossy();
+        let name = match file_name.get(clip_stem.len()..) {
+            Some(rest) if !dest_stem.eq_ignore_ascii_case(clip_stem) => {
+                format!("{}{}", dest_stem, rest)
+            }
+            _ => file_name.to_string(),
+        };
+
+        let existing = if self.options.skip_duplicates {
+            find_identical(&sidecar.path, sidecar.size, dest_dir, &name)
+        } else {
+            None
+        };
+        let (action, dest_path) = match existing {
+            Some(path) => ("skip", path),
+            // Always copied, even in a move.
+            None => ("copy", resolve_collision(dest_dir, &name, &mut self.claimed)),
+        };
+
+        self.operations.push(IngestOperation {
+            source_path: sidecar.path.clone(),
+            dest_path: dest_path.to_string_lossy().to_string(),
+            action: action.to_string(),
+            size: sidecar.size,
+            capture_date: clip.capture_date.clone(),
+            device_name: clip.device_name.clone(),
+            hash: None,
         });
     }
-    
-    // Sidecar pass: for each non-skipped file, look for companion files
-    // (.xmp, .srt, .lut, .xml) with the same stem in the same source directory.
-    const SIDECAR_EXTENSIONS: &[&str] = &["xmp", "srt", "lut", "xml", "edl"];
-    let mut sidecar_ops: Vec<IngestOperation> = Vec::new();
-    let ingested_paths: std::collections::HashSet<&str> = operations
-        .iter()
-        .filter(|o| o.action != "skip")
-        .map(|o| o.source_path.as_str())
-        .collect();
 
-    // Companions are matched by reading the directory once rather than probing
-    // constructed names. Probing was wrong twice over on case-insensitive
-    // filesystems (APFS, NTFS, exFAT): `A001.xmp` and `A001.XMP` both reported
-    // as existing, so every sidecar was planned twice and the second landed as
-    // `a001_1.xmp`; and because the stem was lower-cased to build the candidate,
-    // `A001.MP4`'s companion was filed as `a001.xmp`, breaking the name pairing
-    // an NLE relies on — or missed entirely on a case-sensitive source.
-    let mut seen_sidecars: HashSet<String> = HashSet::new();
+    fn leave_out(&mut self, file: &ScannedFile) {
+        self.unreadable.push(LeftOutFile {
+            path: file.path.clone(),
+            size: file.size,
+            reason: LeftOutReason::Unreadable,
+        });
+    }
+}
 
-    for op in operations.iter().filter(|o| o.action != "skip") {
-        let src = Path::new(&op.source_path);
-        let stem = match src.file_stem().map(|s| s.to_string_lossy().to_string()) {
-            Some(s) => s,
-            None => continue,
-        };
-        let parent = match src.parent() {
-            Some(p) => p,
-            None => continue,
-        };
-        let dest_dir = Path::new(&op.dest_path).parent().unwrap_or(dest_root);
+/// Whether `candidate` is a companion of the clip called `clip_stem`.
+///
+/// Usually that means the same name with another extension. Sony is the
+/// exception: `C0001.MP4` keeps its metadata in `C0001M01.XML`.
+fn is_sidecar_of(candidate: &Path, clip_stem: &str) -> bool {
+    let stem = candidate.file_stem().unwrap_or_default().to_string_lossy();
+    let rest = match (stem.get(..clip_stem.len()), stem.get(clip_stem.len()..)) {
+        (Some(start), Some(rest)) if start.eq_ignore_ascii_case(clip_stem) => rest.as_bytes(),
+        _ => return false,
+    };
+    match rest {
+        [] => true,
+        [m, a, b] => {
+            m.eq_ignore_ascii_case(&b'M')
+                && a.is_ascii_digit()
+                && b.is_ascii_digit()
+                && formats::extension_of(candidate) == "xml"
+        }
+        _ => false,
+    }
+}
 
-        let entries = match std::fs::read_dir(parent) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
+/// Describe a file the scanner did not recognise well enough to plan it.
+fn describe_unrecognised(
+    file: &LeftOutFile,
+) -> Result<ScannedFile, Box<dyn std::error::Error + Send + Sync>> {
+    let path = Path::new(&file.path);
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let modified = std::fs::metadata(path)?.modified()?;
 
-        for entry in entries.flatten() {
-            let candidate = entry.path();
+    Ok(ScannedFile {
+        path: file.path.clone(),
+        size: file.size,
+        modified: scanner::format_datetime(modified),
+        created: None,
+        capture_date: crate::ingest::metadata::timestamp_from_filename(&name),
+        device_name: None,
+        file_type: "other".to_string(),
+        hash: None,
+        name,
+    })
+}
 
-            let matches_stem = candidate
-                .file_stem()
-                .map(|s| s.to_string_lossy().eq_ignore_ascii_case(&stem))
-                .unwrap_or(false);
-            let is_sidecar = candidate
-                .extension()
-                .map(|e| {
-                    let ext = e.to_string_lossy().to_lowercase();
-                    SIDECAR_EXTENSIONS.contains(&ext.as_str())
-                })
-                .unwrap_or(false);
+/// Find a byte-identical copy of `source` already in `dir`, under `filename` or
+/// one of the numbered names `resolve_collision` would have given it.
+fn find_identical(source: &str, size: u64, dir: &Path, filename: &str) -> Option<PathBuf> {
+    let mut wanted: Option<String> = None;
 
-            if !matches_stem || !is_sidecar {
-                continue;
-            }
-
-            let candidate_str = candidate.to_string_lossy().to_string();
-            if ingested_paths.contains(candidate_str.as_str())
-                || !seen_sidecars.insert(candidate_str.to_lowercase())
-            {
-                continue;
-            }
-
-            // The real directory entry, so the companion keeps the exact case
-            // its clip has.
-            let sidecar_name = match candidate.file_name() {
-                Some(n) => n.to_string_lossy().to_string(),
-                None => continue,
-            };
-            let sidecar_dest = resolve_collision(dest_dir, &sidecar_name, &mut claimed);
-            let sidecar_size = candidate.metadata().map(|m| m.len()).unwrap_or(0);
-
-            sidecar_ops.push(IngestOperation {
-                source_path: candidate_str,
-                dest_path: sidecar_dest.to_string_lossy().to_string(),
-                action: "copy".to_string(), // always copy sidecars
-                size: sidecar_size,
-                capture_date: op.capture_date.clone(),
-                device_name: op.device_name.clone(),
-                hash: None,
-            });
+    for counter in 0..=9999 {
+        let candidate = dir.join(numbered_name(filename, counter));
+        let found = std::fs::metadata(&candidate).ok()?;
+        if !found.is_file() || found.len() != size {
+            continue;
+        }
+        if wanted.is_none() {
+            wanted = Some(hashing::full_hash(source).ok()?);
+        }
+        if hashing::full_hash(&candidate.to_string_lossy()).ok() == wanted {
+            return Some(candidate);
         }
     }
-    operations.extend(sidecar_ops);
-
-    let total_files = operations.iter().filter(|o| o.action != "skip").count();
-    let total_size: u64 = operations
-        .iter()
-        .filter(|o| o.action != "skip")
-        .map(|o| o.size)
-        .sum();
-    
-    log::info!(
-        "Built plan: {} operations, {} total size, {} duplicates",
-        operations.len(),
-        total_size,
-        duplicate_count
-    );
-    
-    Ok(IngestPlan {
-        operations,
-        total_files,
-        total_size,
-        duplicate_count,
-    })
+    None
 }
 
 /// Confirm a fingerprint hit by comparing whole files.
@@ -277,6 +405,16 @@ pub fn build_plan_sync(
 /// Anything that cannot be confirmed is treated as new: copying a redundant
 /// file wastes space, failing to copy one loses it.
 fn is_confirmed_duplicate(source: &str, known: &logging::IndexEntry) -> bool {
+    // The index remembers what was copied, not what is still there. A clip
+    // deleted from the library since is on this card and nowhere else.
+    let still_there = match (std::fs::metadata(&known.path), std::fs::metadata(source)) {
+        (Ok(copy), Ok(original)) => copy.is_file() && copy.len() == original.len(),
+        _ => false,
+    };
+    if !still_there {
+        return false;
+    }
+
     let source_full = match hashing::full_hash(source) {
         Ok(h) => h,
         Err(e) => {
@@ -291,8 +429,7 @@ fn is_confirmed_duplicate(source: &str, known: &logging::IndexEntry) -> bool {
     }
 
     // Older entries, and same-volume moves that renamed without reading the
-    // bytes, fall back to hashing the file the index points at. If it has been
-    // moved or deleted, treat the source as new.
+    // bytes, fall back to hashing the file the index points at.
     match hashing::full_hash(&known.path) {
         Ok(other) => source_full == other,
         Err(_) => false,
@@ -381,6 +518,19 @@ pub fn parse_date_for_path(date_str: &str) -> Option<String> {
     parse_year_month(date_str).map(|(year, month)| format!("{}/{}", year, month))
 }
 
+/// `clip.mp4` for 0, then `clip_1.mp4`, `clip_2.mp4` and so on.
+fn numbered_name(filename: &str, counter: u128) -> String {
+    if counter == 0 {
+        return filename.to_string();
+    }
+    let path = Path::new(filename);
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    match path.extension() {
+        Some(ext) => format!("{}_{}.{}", stem, counter, ext.to_string_lossy()),
+        None => format!("{}_{}", stem, counter),
+    }
+}
+
 /// Pick a destination path for `filename` inside `dir` that collides with
 /// neither an existing file on disk nor a path already claimed earlier in this
 /// plan. The chosen path is recorded in `claimed`.
@@ -406,26 +556,8 @@ pub fn resolve_collision(
         return take(dest_path, claimed);
     }
 
-    let stem = Path::new(filename)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-
-    let ext = Path::new(filename)
-        .extension()
-        .map(|e| e.to_string_lossy().to_string())
-        .unwrap_or_default();
-
-    let build = |suffix: &str| -> String {
-        if ext.is_empty() {
-            format!("{}_{}", stem, suffix)
-        } else {
-            format!("{}_{}.{}", stem, suffix, ext)
-        }
-    };
-
     for counter in 1..=9999 {
-        let new_path = dir.join(build(&counter.to_string()));
+        let new_path = dir.join(numbered_name(filename, counter));
         if is_free(&new_path, claimed) {
             return take(new_path, claimed);
         }
@@ -435,16 +567,15 @@ pub fn resolve_collision(
     // timestamp suffix rather than returning a path that would clobber another.
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos().to_string())
-        .unwrap_or_else(|_| "dup".to_string());
-    take(dir.join(build(&unique)), claimed)
+        .map(|d| d.as_nanos())
+        .unwrap_or(u128::MAX);
+    take(dir.join(numbered_name(filename, unique)), claimed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::PathBuf;
 
     fn tmpdir(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(name);
@@ -481,6 +612,7 @@ mod tests {
             skip_duplicates,
             dest_root: dest.to_string_lossy().to_string(),
             force_date: None,
+            include_unrecognised: false,
         }
     }
 
@@ -775,6 +907,7 @@ mod tests {
                 skip_duplicates: false,
                 dest_root: dest.to_string_lossy().to_string(),
                 force_date: Some("2026-08-04".into()),
+                include_unrecognised: false,
             },
         )
         .unwrap();
@@ -782,12 +915,12 @@ mod tests {
         assert_eq!(plan.operations.len(), 2);
         for op in &plan.operations {
             assert!(
-                op.dest_path.contains("/2026/08/"),
+                rel(op, &dest).starts_with("2026/08/"),
                 "every file must land under the forced date, got {}",
                 op.dest_path
             );
-            assert!(!op.dest_path.contains("/2016/"), "stale date leaked: {}", op.dest_path);
-            assert!(!op.dest_path.contains("/2024/"), "stale date leaked: {}", op.dest_path);
+            assert!(!rel(op, &dest).contains("2016/"), "stale date leaked: {}", op.dest_path);
+            assert!(!rel(op, &dest).contains("2024/"), "stale date leaked: {}", op.dest_path);
         }
 
         std::fs::remove_dir_all(&src).ok();
@@ -816,6 +949,7 @@ mod tests {
                 skip_duplicates: false,
                 dest_root: dest.to_string_lossy().to_string(),
                 force_date: Some("2026-08-04".into()),
+                include_unrecognised: false,
             },
         )
         .unwrap();
@@ -850,13 +984,14 @@ mod tests {
                     skip_duplicates: false,
                     dest_root: dest.to_string_lossy().to_string(),
                     force_date: Some(bad.into()),
+                    include_unrecognised: false,
                 },
             )
             .unwrap();
 
-            let p = &plan.operations[0].dest_path;
+            let p = rel(&plan.operations[0], &dest);
             assert!(
-                p.contains("/2024/07/"),
+                p.starts_with("2024/07/"),
                 "override {bad:?} should have been ignored, got {p}"
             );
             assert!(!p.contains(bad) || bad.is_empty(), "override {bad:?} leaked into {p}");
@@ -889,6 +1024,7 @@ mod tests {
                 skip_duplicates: false,
                 dest_root: dest.to_string_lossy().to_string(),
             force_date: None,
+            include_unrecognised: false,
         },
         )
         .unwrap();
@@ -1165,6 +1301,189 @@ mod tests {
             "sidecar must keep the on-disk name it had beside the clip"
         );
 
+        fs::remove_dir_all(&root).ok();
+    }
+
+    // --- what must never be reported as safely ingested ------------------
+
+    /// Run a plan the way the executor does and record it, without a window.
+    fn ingest(plan: &IngestPlan, options: &IngestOptions, stop_after: usize) {
+        let mut entries = Vec::new();
+        for op in plan.operations.iter().take(stop_after) {
+            let status = if op.action == "skip" {
+                "skipped"
+            } else {
+                let dest = Path::new(&op.dest_path);
+                fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                fs::copy(&op.source_path, dest).unwrap();
+                "success"
+            };
+            let mut entry = logging::create_log_entry(
+                &op.source_path,
+                &op.dest_path,
+                op.size,
+                op.hash.clone(),
+                op.capture_date.clone(),
+                op.device_name.clone(),
+                status,
+                None,
+            );
+            if status == "success" {
+                entry.full_hash = hashing::full_hash(&op.source_path).ok();
+            }
+            entries.push(entry);
+        }
+        logging::save_log(&options.dest_root, &[], options, &entries).unwrap();
+    }
+
+    fn setup(name: &str) -> (PathBuf, PathBuf, IngestOptions) {
+        let root = tmpdir(name);
+        let src = root.join("card");
+        fs::create_dir_all(&src).unwrap();
+        let options = options(&root.join("library"), true);
+        (root, src, options)
+    }
+
+    /// The index remembers a clip that has since been deleted from the library.
+    /// Skipping it would leave the card holding the only copy.
+    #[test]
+    fn a_clip_deleted_from_the_library_is_copied_again() {
+        let (root, src, options) = setup("ingst_plan_deleted");
+        write_file(&src, "A001.mp4", b"footage");
+
+        let first = build_plan_sync(vec![source(&src, "Cam")], &options).unwrap();
+        ingest(&first, &options, usize::MAX);
+        let again = build_plan_sync(vec![source(&src, "Cam")], &options).unwrap();
+        assert_eq!(again.operations[0].action, "skip", "still there, so a duplicate");
+        assert_eq!(again.operations[0].dest_path, first.operations[0].dest_path);
+
+        fs::remove_file(&first.operations[0].dest_path).unwrap();
+        let after = build_plan_sync(vec![source(&src, "Cam")], &options).unwrap();
+        assert_eq!(after.operations[0].action, "copy");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// Re-reading a card repeatedly must keep recognising it. A skip used to
+    /// repoint the index at a file that was never written.
+    #[test]
+    fn repeated_ingests_keep_recognising_the_same_clip() {
+        let (root, src, options) = setup("ingst_plan_repeat");
+        write_file(&src, "A001.mp4", b"footage");
+        write_file(&src, "A001.srt", b"captions");
+
+        for run in 0..4 {
+            let plan = build_plan_sync(vec![source(&src, "Cam")], &options).unwrap();
+            let expected = if run == 0 { 2 } else { 0 };
+            assert_eq!(plan.total_files, expected, "run {run}: {:?}", plan.operations);
+            ingest(&plan, &options, usize::MAX);
+        }
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// Stopping after the clip must not strand its captions: the next run has
+    /// to notice they never arrived, even though the clip did.
+    #[test]
+    fn a_sidecar_missed_by_a_cancelled_run_is_picked_up() {
+        let (root, src, options) = setup("ingst_plan_cancelled_sidecar");
+        write_file(&src, "A001.mp4", b"footage");
+        write_file(&src, "A001.srt", b"captions");
+        write_file(&src, "B001.mp4", b"other footage");
+
+        let first = build_plan_sync(vec![source(&src, "Cam")], &options).unwrap();
+        let clip = first.operations.iter().position(|o| o.source_path.ends_with("A001.mp4")).unwrap();
+        assert!(
+            first.operations[clip + 1].source_path.ends_with("A001.srt"),
+            "a companion must be copied straight after its clip"
+        );
+        ingest(&first, &options, clip + 1);
+
+        let second = build_plan_sync(vec![source(&src, "Cam")], &options).unwrap();
+        let srt = second.operations.iter().find(|o| o.source_path.ends_with("A001.srt")).unwrap();
+        assert_eq!(srt.action, "copy");
+        assert_eq!(srt.dest_path, first.operations[clip + 1].dest_path);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// Two cards both holding A001 give the second clip a new name, and its
+    /// captions have to follow or an editor attaches them to the wrong take.
+    #[test]
+    fn a_renamed_clip_renames_its_sidecars() {
+        let (root, src, options) = setup("ingst_plan_renamed_sidecar");
+        let other = root.join("card_b");
+        fs::create_dir_all(&other).unwrap();
+        for (dir, clip) in [(&src, &b"take one"[..]), (&other, &b"take two"[..])] {
+            set_mtime(&write_file(dir, "C0001.MP4", clip), 1_551_700_800);
+            write_file(dir, "C0001M01.XML", clip);
+        }
+
+        let plan =
+            build_plan_sync(vec![source(&src, "Cam"), source(&other, "Cam")], &options).unwrap();
+        let names: Vec<String> = plan
+            .operations
+            .iter()
+            .map(|o| Path::new(&o.dest_path).file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, ["C0001.MP4", "C0001M01.XML", "C0001_1.MP4", "C0001_1M01.XML"]);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn sony_metadata_pairs_only_with_its_own_clip() {
+        assert!(is_sidecar_of(Path::new("C0001M01.XML"), "C0001"));
+        assert!(is_sidecar_of(Path::new("c0001.xmp"), "C0001"));
+        assert!(!is_sidecar_of(Path::new("C0001M01.XML"), "C000"));
+        assert!(!is_sidecar_of(Path::new("C0001M01.SRT"), "C0001"));
+        assert!(!is_sidecar_of(Path::new("C00012.XML"), "C0001"));
+        assert!(!is_sidecar_of(Path::new("é.xml"), "C"));
+    }
+
+    /// Whatever is not going to be copied has to be named, and copied on request.
+    #[test]
+    fn files_left_on_the_card_are_reported_and_can_be_included() {
+        let (root, src, mut options) = setup("ingst_plan_left_out");
+        write_file(&src, "A001.mp4", b"footage");
+        write_file(&src, "A001.LRV", b"preview");
+        write_file(&src, "SHOTLIST.TXT", b"notes");
+
+        let plan = build_plan_sync(vec![source(&src, "Cam")], &options).unwrap();
+        assert_eq!(plan.operations.len(), 1);
+        let mut left: Vec<_> = plan.left_out.iter().map(|f| (f.size, f.reason)).collect();
+        left.sort_by_key(|f| f.0);
+        assert_eq!(left, [(5, LeftOutReason::Unrecognised), (7, LeftOutReason::Preview)]);
+
+        options.include_unrecognised = true;
+        let plan = build_plan_sync(vec![source(&src, "Cam")], &options).unwrap();
+        assert_eq!(plan.operations.len(), 3);
+        assert!(plan.left_out.is_empty());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// Choosing a library inside the source must not ingest the library.
+    #[test]
+    fn a_library_inside_the_source_is_not_scanned() {
+        let (root, src, mut options) = setup("ingst_plan_nested_library");
+        write_file(&src, "A001.mp4", b"footage");
+        let library = src.join("library");
+        fs::create_dir_all(library.join("2026")).unwrap();
+        write_file(&library.join("2026"), "old.mp4", b"already ingested");
+        options.dest_root = library.to_string_lossy().to_string();
+
+        let plan = build_plan_sync(vec![source(&src, "Cam")], &options).unwrap();
+        assert_eq!(plan.operations.len(), 1, "{:?}", plan.operations);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// A card pulled out mid-way must be an error, not an empty card.
+    #[test]
+    fn a_missing_source_is_an_error() {
+        let (root, src, options) = setup("ingst_plan_missing_source");
+        assert!(build_plan_sync(vec![source(&src.join("gone"), "Cam")], &options).is_err());
         fs::remove_dir_all(&root).ok();
     }
 }

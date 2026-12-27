@@ -1,3 +1,6 @@
+/** Theme colours live in src/index.css, one set for dark and one for light. */
+const token = (name) => `rgb(var(--${name}) / <alpha-value>)`;
+
 /** @type {import('tailwindcss').Config} */
 export default {
   content: [
@@ -8,20 +11,17 @@ export default {
   theme: {
     extend: {
       colors: {
-        surface: {
-          light: '#FFFFFF',
-          dark: '#1E293B',
-        },
-        background: {
-          light: '#FAFAFA',
-          dark: '#0F172A',
-        },
-        accent: {
-          DEFAULT: '#0D9488',
-          hover: '#0F766E',
-          dark: '#2DD4BF',
-          'dark-hover': '#5EEAD4',
-        },
+        ground: token('ground'),
+        panel: token('panel'),
+        line: token('line'),
+        edge: token('edge'),
+        ink: token('ink'),
+        soft: token('soft'),
+        accent: { DEFAULT: token('accent'), ink: token('accent-ink') },
+        warn: token('warn'),
+        danger: token('danger'),
+        known: token('known'),
+        waiting: token('waiting'),
       },
       fontFamily: {
         sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', '"Segoe UI"', 'sans-serif'],

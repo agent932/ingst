@@ -1,201 +1,81 @@
 import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { initialStates, type FileState } from '../utils/ledger';
+import type {
+  DestInfo, FileEvent, IngestPlan, IngestResult, Operation, ProgressEvent, Settings, Source, Theme,
+} from '../types';
 
-export interface Source {
-  path: string;
-  label: string;
-  exclusions: string[];
-  fileCount?: number;
-  totalSize?: number;
-  videos?: number;
-  photos?: number;
-  audio?: number;
-}
-
-export interface ScannedFile {
-  path: string;
-  name: string;
-  size: number;
-  modified: string;
-  created?: string;
-  capture_date?: string;
-  device_name?: string;
-  file_type: string;
-  hash?: string;
-}
-
-export interface IngestOperation {
-  source_path: string;
-  dest_path: string;
-  action: string;
-  size: number;
-  capture_date?: string;
-  device_name: string;
-  hash?: string;
-}
-
-export interface IngestPlan {
-  operations: IngestOperation[];
-  total_files: number;
-  total_size: number;
-  duplicate_count: number;
-}
-
-export interface ProgressEvent {
-  current_file: string;
-  current_index: number;
-  total: number;
-  bytes_copied: number;
-  total_bytes: number;
-  current_file_bytes: number;
-  current_file_total: number;
-  elapsed_secs: number;
-  status: string;
-}
-
-export interface Settings {
-  last_destination?: string;
-  default_operation: string;
-  skip_duplicates_default: boolean;
-  theme: string;
-}
-
-export interface IngestResult {
-  success_count: number;
-  skipped_count: number;
-  error_count: number;
-  errors: string[];
-  log_path: string;
-  cancelled: boolean;
-  remaining_count: number;
-}
+/** How often buffered per-file events reach the screen. */
+const FLUSH_MS = 100;
+/** Window the transfer speed is averaged over. */
+const SPEED_WINDOW_MS = 5000;
 
 interface StoreState {
-  currentStep: number;
-  theme: 'light' | 'dark' | 'system';
   sources: Source[];
   destination: string;
-  operation: 'copy' | 'move';
+  destInfo: DestInfo | null;
+  operation: Operation;
   skipDuplicates: boolean;
+  theme: Theme;
   /**
    * `YYYY-MM-DD` to file everything under, or null to trust the files.
    *
    * Held as the resolved date rather than a flag so the plan and the transfer
-   * cannot disagree about which day "today" was — an ingest running across
+   * cannot disagree about which day "today" was: an ingest running across
    * midnight would otherwise split itself over two folders.
    */
   forceDate: string | null;
-  scannedFiles: ScannedFile[];
-  ingestPlan: IngestPlan | null;
-  progress: ProgressEvent | null;
-  ingestResult: IngestResult | null;
-  isScanning: boolean;
-  isIngesting: boolean;
-  /** Whether the current plan's transfer has already been launched. */
-  ingestStarted: boolean;
-  settings: Settings;
+  includeUnrecognised: boolean;
 
-  setCurrentStep: (step: number) => void;
-  setTheme: (theme: 'light' | 'dark' | 'system') => void;
+  plan: IngestPlan | null;
+  isPlanning: boolean;
+  /** One state per entry in `plan.operations`. */
+  fileStates: FileState[];
+
+  phase: 'ready' | 'running' | 'finished';
+  isPaused: boolean;
+  isStopping: boolean;
+  progress: ProgressEvent | null;
+  bytesPerSecond: number;
+  result: IngestResult | null;
+  error: string | null;
+
+  loadSettings: () => Promise<void>;
+  setTheme: (theme: Theme) => void;
+  setSkipDuplicates: (skip: boolean) => void;
+  setOperation: (operation: Operation) => void;
+  setDestination: (path: string) => void;
   addSource: (source: Source) => void;
   removeSource: (path: string) => void;
-  updateSource: (path: string, updates: Partial<Source>) => void;
-  setDestination: (path: string) => void;
-  setOperation: (op: 'copy' | 'move') => void;
-  setSkipDuplicates: (skip: boolean) => void;
   setForceDate: (date: string | null) => void;
-  setScannedFiles: (files: ScannedFile[]) => void;
-  setIngestPlan: (plan: IngestPlan | null) => void;
-  setProgress: (progress: ProgressEvent | null) => void;
-  setIngestResult: (result: IngestResult | null) => void;
-  setIsScanning: (scanning: boolean) => void;
-  setIsIngesting: (ingesting: boolean) => void;
-  setIngestStarted: (started: boolean) => void;
-  loadSettings: () => Promise<void>;
-  saveSettings: () => Promise<void>;
-  nextStep: () => void;
-  prevStep: () => void;
-  reset: () => void;
+  setIncludeUnrecognised: (include: boolean) => void;
+  replan: () => Promise<void>;
+  start: () => Promise<void>;
+  togglePause: () => Promise<void>;
+  cancel: () => Promise<void>;
+  nextCard: () => void;
 }
 
-export const useStore = create<StoreState>((set, get) => ({
-  currentStep: 1,
-  theme: 'system',
-  sources: [],
-  destination: '',
-  operation: 'copy',
-  skipDuplicates: true,
-  forceDate: null,
-  scannedFiles: [],
-  ingestPlan: null,
+const noRun = {
+  phase: 'ready' as const,
+  isPaused: false,
+  isStopping: false,
   progress: null,
-  ingestResult: null,
-  isScanning: false,
-  isIngesting: false,
-  ingestStarted: false,
-  settings: {
-    default_operation: 'copy',
-    skip_duplicates_default: true,
-    theme: 'system',
-  },
+  bytesPerSecond: 0,
+  result: null,
+  error: null,
+};
 
-  setCurrentStep: (step) => set({ currentStep: step }),
-  setTheme: (theme) => set({ theme }),
-  
-  addSource: (source) => set((state) => ({ 
-    sources: [...state.sources, source] 
-  })),
-  
-  removeSource: (path) => set((state) => ({ 
-    sources: state.sources.filter(s => s.path !== path) 
-  })),
-  
-  updateSource: (path, updates) => set((state) => ({
-    sources: state.sources.map(s => 
-      s.path === path ? { ...s, ...updates } : s
-    )
-  })),
-  
-  setDestination: (path) => set({ destination: path }),
-  setOperation: (op) => set({ operation: op }),
-  setSkipDuplicates: (skip) => set({ skipDuplicates: skip }),
-  setForceDate: (date) => set({ forceDate: date }),
-  setScannedFiles: (files) => set({ scannedFiles: files }),
+export const useStore = create<StoreState>((set, get) => {
+  // Every change to the inputs plans again. Only the latest answer counts: a
+  // slow scan finishing late must not replace the plan for newer choices.
+  let planRequest = 0;
 
-  // A new plan means a new run: clear the previous run's progress, result, and
-  // started flag so the Ingest step can execute again.
-  setIngestPlan: (plan) => set({
-    ingestPlan: plan,
-    ingestStarted: false,
-    ingestResult: null,
-    progress: null,
-  }),
-
-  setProgress: (progress) => set({ progress }),
-  setIngestResult: (result) => set({ ingestResult: result }),
-  setIsScanning: (scanning) => set({ isScanning: scanning }),
-  setIsIngesting: (ingesting) => set({ isIngesting: ingesting }),
-  setIngestStarted: (started) => set({ ingestStarted: started }),
-  
-  loadSettings: async () => {
-    try {
-      const settings = await invoke<Settings>('get_settings');
-      set({ 
-        settings,
-        theme: settings.theme as 'light' | 'dark' | 'system',
-        destination: settings.last_destination || '',
-        operation: settings.default_operation as 'copy' | 'move',
-        skipDuplicates: settings.skip_duplicates_default,
-      });
-    } catch (e) {
-      console.error('Failed to load settings:', e);
-    }
-  },
-  
-  saveSettings: async () => {
-    const { theme, destination, operation, skipDuplicates } = get();
+  const saveSettings = async () => {
+    const { destination, operation, skipDuplicates, theme } = get();
     const settings: Settings = {
-      last_destination: destination,
+      last_destination: destination || null,
       default_operation: operation,
       skip_duplicates_default: skipDuplicates,
       theme,
@@ -205,31 +85,173 @@ export const useStore = create<StoreState>((set, get) => ({
     } catch (e) {
       console.error('Failed to save settings:', e);
     }
-  },
-  
-  nextStep: () => set((state) => ({ 
-    currentStep: Math.min(state.currentStep + 1, 6) 
-  })),
-  
-  prevStep: () => set((state) => ({ 
-    currentStep: Math.max(state.currentStep - 1, 1) 
-  })),
-  
-  reset: () => set((state) => ({
-    currentStep: 1,
+  };
+
+  const options = () => {
+    const { operation, skipDuplicates, destination, forceDate, includeUnrecognised } = get();
+    return {
+      operation,
+      skip_duplicates: skipDuplicates,
+      dest_root: destination,
+      force_date: forceDate,
+      include_unrecognised: includeUnrecognised,
+    };
+  };
+
+  /** Apply a change to the inputs, unless files are already moving. */
+  const change = (update: Partial<StoreState>) => {
+    if (get().phase === 'running') return;
+    set(update);
+    void get().replan();
+  };
+
+  return {
     sources: [],
     destination: '',
-    // Fall back to the user's saved defaults rather than hardcoded values,
-    // which used to silently undo their Settings choices on every new ingest.
-    operation: (state.settings.default_operation as 'copy' | 'move') || 'copy',
-    skipDuplicates: state.settings.skip_duplicates_default,
-    // A date override corrects one specific card's clock; it must never
-    // silently carry over to the next ingest.
+    destInfo: null,
+    operation: 'copy',
+    skipDuplicates: true,
+    theme: 'system',
     forceDate: null,
-    scannedFiles: [],
-    ingestPlan: null,
-    progress: null,
-    ingestResult: null,
-    ingestStarted: false,
-  })),
-}));
+    includeUnrecognised: false,
+    plan: null,
+    isPlanning: false,
+    fileStates: [],
+    ...noRun,
+
+    loadSettings: async () => {
+      try {
+        const settings = await invoke<Settings>('get_settings');
+        change({
+          theme: settings.theme as Theme,
+          destination: settings.last_destination || '',
+          operation: settings.default_operation as Operation,
+          skipDuplicates: settings.skip_duplicates_default,
+        });
+      } catch (e) {
+        console.error('Failed to load settings:', e);
+      }
+    },
+
+    setTheme: theme => {
+      set({ theme });
+      void saveSettings();
+    },
+    setSkipDuplicates: skipDuplicates => {
+      change({ skipDuplicates });
+      void saveSettings();
+    },
+    setOperation: operation => {
+      change({ operation });
+      void saveSettings();
+    },
+    setDestination: destination => {
+      change({ destination });
+      void saveSettings();
+    },
+    addSource: source => {
+      const { sources } = get();
+      if (!sources.some(s => s.path === source.path)) change({ sources: [...sources, source] });
+    },
+    removeSource: path => change({ sources: get().sources.filter(s => s.path !== path) }),
+    setForceDate: forceDate => change({ forceDate }),
+    setIncludeUnrecognised: includeUnrecognised => change({ includeUnrecognised }),
+
+    replan: async () => {
+      const request = ++planRequest;
+      const { sources, destination } = get();
+      const isCurrent = () => request === planRequest;
+      set({ plan: null, fileStates: [], destInfo: null, isPlanning: false, ...noRun });
+
+      try {
+        if (!destination) return;
+        const destInfo = await invoke<DestInfo>('get_dest_info', { path: destination });
+        if (!isCurrent()) return;
+        set({ destInfo });
+
+        if (sources.length === 0) return;
+        set({ isPlanning: true });
+        const plan = await invoke<IngestPlan>('build_ingest_plan', {
+          sources: sources.map(({ path, label }) => ({ path, label, exclusions: [] })),
+          options: options(),
+        });
+        if (isCurrent()) set({ plan, fileStates: initialStates(plan), isPlanning: false });
+      } catch (e) {
+        if (isCurrent()) set({ error: String(e), isPlanning: false });
+      }
+    },
+
+    start: async () => {
+      const { plan, phase } = get();
+      if (!plan || phase !== 'ready' || plan.total_files === 0) return;
+      set({ ...noRun, phase: 'running' });
+
+      let pending: FileEvent[] = [];
+      let latest: ProgressEvent | null = null;
+      let samples: { at: number; bytes: number }[] = [];
+
+      const flush = () => {
+        const update: Partial<StoreState> = {};
+        if (pending.length > 0) {
+          const fileStates = get().fileStates.slice();
+          for (const { index, status } of pending) fileStates[index] = status;
+          pending = [];
+          update.fileStates = fileStates;
+        }
+        if (latest) {
+          const at = Date.now();
+          samples = [...samples.filter(s => at - s.at < SPEED_WINDOW_MS), { at, bytes: latest.bytes_copied }];
+          const first = samples[0];
+          update.bytesPerSecond =
+            at > first.at ? Math.max(0, ((latest.bytes_copied - first.bytes) / (at - first.at)) * 1000) : 0;
+          update.progress = latest;
+          latest = null;
+        }
+        if (Object.keys(update).length > 0) set(update);
+      };
+
+      const stopListening: (() => void)[] = [];
+      const timer = setInterval(flush, FLUSH_MS);
+      try {
+        // Listening first, so the opening events are not missed.
+        stopListening.push(await listen<FileEvent>('ingest-file', e => pending.push(e.payload)));
+        stopListening.push(await listen<ProgressEvent>('ingest-progress', e => { latest = e.payload; }));
+
+        const result = await invoke<IngestResult>('execute_ingest', { plan, options: options() });
+        // Events travel separately from the answer and can trail it slightly.
+        await new Promise(resolve => setTimeout(resolve, FLUSH_MS));
+        flush();
+        // The result is the authority. A clean run finished every file, and in
+        // any other, whatever was not reported done is not claimed to be.
+        const isClean = result.error_count === 0 && !result.cancelled;
+        const fileStates = get().fileStates.map((s): FileState =>
+          s === 'waiting' || s === 'copying' ? (isClean ? 'done' : 'waiting') : s);
+        set({ fileStates, result, phase: 'finished', isPaused: false, isStopping: false });
+      } catch (e) {
+        flush();
+        set({ error: `The ingest stopped: ${e}`, phase: 'finished', isPaused: false, isStopping: false });
+      } finally {
+        clearInterval(timer);
+        stopListening.forEach(stop => stop());
+      }
+    },
+
+    togglePause: async () => {
+      const { isPaused } = get();
+      await invoke(isPaused ? 'resume_ingest' : 'pause_ingest');
+      set({ isPaused: !isPaused });
+    },
+
+    cancel: async () => {
+      set({ isStopping: true });
+      await invoke('cancel_ingest');
+    },
+
+    nextCard: () => change({
+      sources: [],
+      // These correct one specific card and must never carry over silently.
+      forceDate: null,
+      includeUnrecognised: false,
+    }),
+  };
+});

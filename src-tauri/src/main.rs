@@ -7,7 +7,6 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_log::Builder::new().build())
-        .plugin(tauri_plugin_shell::init())
         .setup(|app| {
             log::info!("Ingst application starting...");
             ingst_lib::utils::paths::log_sidecar_status();
@@ -32,6 +31,7 @@ fn main() {
             ingst_lib::commands::save_settings,
             ingst_lib::commands::get_mounted_volumes,
             ingst_lib::commands::get_thumbnail,
+            ingst_lib::commands::open_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

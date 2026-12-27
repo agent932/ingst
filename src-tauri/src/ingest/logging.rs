@@ -1,7 +1,7 @@
 use crate::IngestOptions;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -95,6 +95,29 @@ pub fn save_log(
     options: &IngestOptions,
     entries: &[LogEntry],
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    // The two records are independent, so a log that will not save must not
+    // stop the index from being updated: without it the next run would copy
+    // everything again.
+    let log = write_log(dest_root, sources, options, entries);
+    let index = update_hash_index(dest_root, entries);
+
+    let log_file = log.map_err(|e| format!("The log could not be saved: {}", e))?;
+    index.map_err(|e| format!("The duplicate history could not be saved: {}", e))?;
+
+    // Rotate only once the hashes are persisted, so rotation can never discard
+    // the only record of a previously-ingested file.
+    if let Some(log_dir) = log_file.parent() {
+        rotate_logs(log_dir);
+    }
+    Ok(log_file.to_string_lossy().to_string())
+}
+
+fn write_log(
+    dest_root: &str,
+    sources: &[String],
+    options: &IngestOptions,
+    entries: &[LogEntry],
+) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     let timestamp = Utc::now().format("%Y%m%d_%H%M%S").to_string();
     
     let log_dir = Path::new(dest_root)
@@ -123,16 +146,7 @@ pub fn save_log(
 
     log::info!("Log saved to {:?}", log_file);
 
-    // Persist hashes *before* rotating, so rotation can never discard the only
-    // record of a previously-ingested file.
-    if let Err(e) = update_hash_index(dest_root, entries) {
-        log::warn!("Failed to update dedup index: {}", e);
-    }
-
-    rotate_logs(&log_dir);
-
-
-    Ok(log_file.to_string_lossy().to_string())
+    Ok(log_file)
 }
 
 fn index_path(dest_root: &str) -> PathBuf {
@@ -171,9 +185,18 @@ pub fn update_hash_index(
     let mut index = read_index(&path);
 
     for entry in entries {
-        if entry.status == "success" || entry.status == "skipped" {
+        if entry.status == "skipped" {
+            // Nothing was written, so a skip must never move an existing entry:
+            // the recorded path is what proves the file is really there.
             if let Some(hash) = &entry.hash {
-                // A skip records no full hash, so keep whichever one is already
+                index.entry(hash.clone()).or_insert_with(|| IndexEntry {
+                    path: entry.dest_path.clone(),
+                    full_hash: None,
+                });
+            }
+        } else if entry.status == "success" {
+            if let Some(hash) = &entry.hash {
+                // A same-volume move records no full hash, so keep whichever one is already
                 // stored rather than blanking it and forcing later runs back
                 // onto the slower confirm-by-reading-the-library path.
                 let retained = index.get(hash).and_then(|e| e.full_hash.clone());
@@ -252,10 +275,27 @@ pub fn load_existing_hashes(dest_root: &str) -> HashMap<String, IndexEntry> {
                             for entry in log.entries {
                                 if entry.status == "success" || entry.status == "skipped" {
                                     if let Some(hash) = entry.hash {
-                                        hashes.entry(hash).or_insert(IndexEntry {
+                                        let found = IndexEntry {
                                             path: entry.dest_path,
                                             full_hash: entry.full_hash,
-                                        });
+                                        };
+                                        match hashes.entry(hash) {
+                                            Entry::Vacant(slot) => {
+                                                slot.insert(found);
+                                            }
+                                            // Earlier versions let a skip repoint the
+                                            // index at a path that was never written.
+                                            // Prefer a log that knows the real one.
+                                            Entry::Occupied(mut slot) => {
+                                                let known = slot.get_mut();
+                                                if known.path != found.path
+                                                    && !Path::new(&known.path).exists()
+                                                    && Path::new(&found.path).exists()
+                                                {
+                                                    known.path = found.path;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -522,6 +562,7 @@ mod tests {
             skip_duplicates: true,
             dest_root: dest_root.clone(),
             force_date: None,
+            include_unrecognised: false,
         };
         let entries = vec![entry("success", Some("saved-hash"), "a.mp4")];
 

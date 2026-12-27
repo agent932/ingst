@@ -5,8 +5,30 @@
 A correctness release. Every fix below was verified against real camera media,
 mostly an Insta360 Luna Ultra card.
 
+### New — one screen
+
+- **The six-step wizard is now a single console.** The card, the library, the
+  options and the plan are visible together, and one button starts the ingest.
+- **Every file on the card is shown**, and the screen says whether the card is
+  safe to format. Unrecognised and unreadable files are listed rather than
+  silently passed over, and unrecognised ones can be included.
+- **An ingest that will not fit is stopped before it starts.**
+
 ### Fixed — data loss
 
+- **A clip deleted from the library is copied again.** The duplicate check
+  trusted its history without looking for the file, so the card could be left
+  holding the only copy.
+- **Companion files survive a cancelled ingest.** They were copied last, and the
+  next run skipped them along with their already-copied clip. They now follow
+  their clip directly, and are checked on their own.
+- **Copies are forced to disk before a move deletes the original.**
+- **Original modified dates are kept.** For audio and camera raw video this is
+  the only record of when they were recorded.
+- **A file that appears at a destination after planning is not overwritten.**
+- **A log that cannot be saved no longer reports the ingest as failed**, or
+  claims that nothing was moved.
+- **One unreadable file no longer stops the whole card from being planned.**
 - **Same-named files no longer overwrite each other.** Destination names were
   checked against the disk, but at plan time nothing has been written yet, so
   two files with the same name bound for the same folder were given the same
@@ -35,6 +57,10 @@ mostly an Insta360 Luna Ultra card.
 
 ### Fixed — organisation
 
+- **Sony's `C0001M01.XML` metadata travels with its clip.**
+- **Companions are renamed with their clip** when its name was already taken.
+- **Files dated only by modified time use local time**, not UTC, which put late
+  evening recordings in the wrong month.
 - **Video no longer lands in a folder named after the file.** The QuickTime
   metadata key was misspelled, so no video ever resolved a device name, and the
   fallback used the file's own path — every clip got its own folder. Files now
@@ -76,6 +102,11 @@ mostly an Insta360 Luna Ultra card.
 
 ### Fixed — devices and packaging
 
+- **Card detection works on current Windows 11**, where the tool it relied on
+  has been removed, and handles drive names with spaces.
+- **Opening the library and log folders works.**
+- **Settings are saved when changed**, not only after an ingest.
+- **Tests run on macOS and Windows for every pull request.**
 - **Volumes whose name contains a space are detected.** `/Volumes/SD Card` was
   truncated to `/Volumes/SD` and scanned as empty.
 - **Released macOS builds ship a working ffmpeg.** The bundled binaries were

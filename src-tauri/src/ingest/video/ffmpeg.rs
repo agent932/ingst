@@ -6,7 +6,7 @@
 
 use super::{VideoBackend, VideoInfo};
 use std::path::Path;
-use std::process::Command;
+use crate::utils::paths::quiet_command;
 
 pub struct Ffmpeg;
 
@@ -23,7 +23,7 @@ impl VideoBackend for Ffmpeg {
     }
 
     fn info(&self, path: &Path) -> Option<VideoInfo> {
-        let output = Command::new(crate::utils::paths::ffprobe_path())
+        let output = quiet_command(crate::utils::paths::ffprobe_path())
             .arg("-v")
             .arg("quiet")
             .arg("-print_format")
@@ -76,7 +76,7 @@ impl VideoBackend for Ffmpeg {
         // the JPEG encoder requires.
         let scale = format!("scale={}:-2", max_dim);
 
-        let output = Command::new(crate::utils::paths::ffmpeg_path())
+        let output = quiet_command(crate::utils::paths::ffmpeg_path())
             .args(["-ss", "1", "-i"])
             .arg(path)
             .args([

@@ -1,4 +1,4 @@
-use crate::{IngestOptions, IngestPlan, IngestResult, ProgressEvent};
+use crate::{FileEvent, IngestOptions, IngestPlan, IngestResult, ProgressEvent};
 use crate::ingest::logging::create_log_entry;
 use std::collections::HashMap;
 use std::path::Path;
@@ -59,6 +59,10 @@ fn emit_progress(
         },
     )
     .ok();
+}
+
+fn emit_file(app: &AppHandle, index: usize, status: &str) {
+    app.emit("ingest-file", &FileEvent { index, status: status.to_string() }).ok();
 }
 
 pub async fn execute_plan<F, P>(
@@ -167,7 +171,7 @@ where
 
     let mut join_set: JoinSet<()> = JoinSet::new();
 
-    'outer: for operation in plan.operations.iter() {
+    'outer: for (index, operation) in plan.operations.iter().enumerate() {
         // Acquire a semaphore slot with periodic cancel/pause checks.
         let permit = loop {
             if is_cancelled() {
@@ -214,6 +218,7 @@ where
 
             // Register with the ticker so its bytes show up in live progress.
             if is_transfer {
+                emit_file(&app_c, index, "copying");
                 in_flight_c
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -299,6 +304,10 @@ where
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&op.source_path);
+            }
+
+            if is_transfer {
+                emit_file(&app_c, index, if result.is_ok() { "done" } else { "error" });
             }
 
             match result {
@@ -388,7 +397,10 @@ where
     // was stopped rather than claiming it finished.
     let cancelled = is_cancelled();
 
-    let log_path = crate::ingest::logging::save_log(
+    // The files are already in place by now. Failing the whole run because its
+    // record did not save told the user nothing had been transferred, which is
+    // false, and after a move dangerously so.
+    let (log_path, log_warning) = match crate::ingest::logging::save_log(
         &options.dest_root,
         &plan
             .operations
@@ -397,7 +409,13 @@ where
             .collect::<Vec<_>>(),
         options,
         &log_entries.lock().unwrap_or_else(|e| e.into_inner()),
-    )?;
+    ) {
+        Ok(path) => (path, None),
+        Err(e) => {
+            log::error!("{}", e);
+            (String::new(), Some(e.to_string()))
+        }
+    };
 
     let final_bytes = bytes_copied.load(Ordering::SeqCst);
 
@@ -435,6 +453,7 @@ where
         error_count:   errors_n,
         errors:        final_errors,
         log_path,
+        log_warning,
         cancelled,
         remaining_count: total.saturating_sub(completed_count.load(Ordering::SeqCst)),
     })
@@ -475,7 +494,13 @@ fn copy_verified(
     let _ = std::fs::remove_file(&temp_path);
 
     // Hash of the source, computed during the copy rather than by re-reading it.
-    let src_hash = copy_file_hashing(source, &temp, bytes_tracker)?;
+    let src_hash = match copy_file_hashing(source, &temp, bytes_tracker) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(e);
+        }
+    };
 
     verifying.store(true, Ordering::SeqCst);
 
@@ -499,11 +524,42 @@ fn copy_verified(
         .into());
     }
 
+    if let Err(e) = refuse_overwrite(dest_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(e);
+    }
     std::fs::rename(&temp_path, dest_path)?;
+    sync_parent_dir(dest_path);
 
     // Returned so the log and dedup index can record it: a stored whole-file
     // hash lets a later run confirm a duplicate by reading only the source.
     Ok(src_hash)
+}
+
+/// The plan picked a free name, but time has passed since. Rename replaces
+/// silently, so anything that has appeared there meanwhile would be lost.
+fn refuse_overwrite(dest: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if dest.exists() {
+        return Err(format!(
+            "{} appeared after the plan was made, so it was left alone",
+            dest.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Make the rename itself durable. Best effort: some network and FAT volumes
+/// refuse it, and the file's own contents are already flushed by this point.
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+            log::debug!("Could not sync {:?}: {}", dir, e);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Copy `source` to `dest`, returning the SHA-256 of the bytes as they stream past.
@@ -546,8 +602,20 @@ fn copy_file_hashing(
         bytes_tracker.store(bytes_written, Ordering::SeqCst);
     }
 
-    // Close the handle before the copy is read back for verification.
-    std::io::Write::flush(&mut dest_file)?;
+    // Keep the original's modified time. Audio and camera-raw video carry no
+    // other date, so without this the day it was recorded is lost for good once
+    // the card is formatted.
+    let modified = source_file.metadata().and_then(|m| m.modified());
+    if let Err(e) = modified
+        .and_then(|t| dest_file.set_times(std::fs::FileTimes::new().set_modified(t)))
+    {
+        log::warn!("Could not keep the original date on {}: {}", dest, e);
+    }
+
+    // Force the bytes to the drive, not just to the OS cache: a move deletes
+    // the original next, and a card may be formatted or a drive unplugged the
+    // moment the app says it is done. Then close it for verification.
+    dest_file.sync_all()?;
     drop(dest_file);
 
     Ok(hex::encode(hasher.finalize()))
@@ -567,6 +635,8 @@ fn move_file_with_progress(
         std::fs::create_dir_all(parent)?;
     }
 
+    refuse_overwrite(dest_path)?;
+
     // Try rename first (fast, same volume, and already atomic). Nothing is read,
     // so there is no whole-file hash to report.
     if std::fs::rename(source_path, dest_path).is_ok() {
@@ -578,7 +648,8 @@ fn move_file_with_progress(
     // Cross-volume: copy through .part and verify before touching the original,
     // so a failure anywhere leaves the source intact.
     let hash = copy_verified(source, dest, bytes_tracker, verifying, hashed)?;
-    std::fs::remove_file(source_path)?;
+    std::fs::remove_file(source_path)
+        .map_err(|e| format!("Copied and verified, but the original could not be removed: {}", e))?;
 
     Ok(Some(hash))
 }
@@ -693,6 +764,56 @@ mod tests {
              only ever created after the source opens"
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn copy(src: &Path, dst: &Path) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        copy_verified(
+            src.to_str().unwrap(),
+            dst.to_str().unwrap(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    /// For audio and camera raw the modified time is the only record of when
+    /// the file was made. Losing it is permanent once the card is formatted.
+    #[test]
+    fn a_copy_keeps_the_original_modified_time() {
+        let dir = tmpdir("ingst_copy_mtime");
+        let (src, dst) = (dir.join("a.wav"), dir.join("out.wav"));
+        std::fs::write(&src, b"audio").unwrap();
+        let shot = std::time::UNIX_EPOCH + Duration::from_secs(1_551_700_800);
+        std::fs::File::options().write(true).open(&src).unwrap().set_modified(shot).unwrap();
+
+        copy(&src, &dst).unwrap();
+
+        assert_eq!(dst.metadata().unwrap().modified().unwrap(), shot);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Something that turned up at the destination after planning is not ours
+    /// to replace, whether the file is being copied or moved.
+    #[test]
+    fn an_existing_file_is_never_overwritten() {
+        let dir = tmpdir("ingst_no_overwrite");
+        let (src, dst) = (dir.join("a.mp4"), dir.join("b.mp4"));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"older footage").unwrap();
+
+        assert!(copy(&src, &dst).is_err());
+        assert!(move_file_with_progress(
+            src.to_str().unwrap(),
+            dst.to_str().unwrap(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .is_err());
+
+        assert_eq!(std::fs::read(&dst).unwrap(), b"older footage");
+        assert!(src.exists() && !part_path(&dst).exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 }
