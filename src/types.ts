@@ -60,8 +60,9 @@ export interface PlanProgress {
   /** 0 while reading, when it is not known yet. */
   files_total: number;
   current_file: string;
-  /** Bytes read so far of a clip being compared in full, otherwise 0. */
+  /** Bytes read so far to compare this clip in full, otherwise 0. */
   bytes_read: number;
+  /** Bytes there are to read, counting the library's copy if it is needed. */
   file_size: number;
 }
 

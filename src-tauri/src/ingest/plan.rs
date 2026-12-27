@@ -269,6 +269,14 @@ impl Planner<'_> {
                     .get(&known.path)
                     .cloned()
                     .unwrap_or_else(|| known.path.clone())
+            })
+            // The index only knows what Ingst recorded, and may name a copy that
+            // has since been removed. The same clip can still be sitting in the
+            // folder this one is headed for, and was being copied in beside it.
+            .or_else(|| {
+                hash.as_ref()?;
+                find_identical(&file.path, file.size, &dest_dir, &file.name, self.watch)
+                    .map(|p| p.to_string_lossy().to_string())
             });
 
         let (action, dest_path) = match existing {
@@ -320,7 +328,7 @@ impl Planner<'_> {
         };
 
         let existing = if self.options.skip_duplicates {
-            find_identical(&sidecar.path, sidecar.size, dest_dir, &name)
+            find_identical(&sidecar.path, sidecar.size, dest_dir, &name, self.watch)
         } else {
             None
         };
@@ -396,7 +404,13 @@ fn describe_unrecognised(
 
 /// Find a byte-identical copy of `source` already in `dir`, under `filename` or
 /// one of the numbered names `resolve_collision` would have given it.
-fn find_identical(source: &str, size: u64, dir: &Path, filename: &str) -> Option<PathBuf> {
+fn find_identical(
+    source: &str,
+    size: u64,
+    dir: &Path,
+    filename: &str,
+    watch: &Watch,
+) -> Option<PathBuf> {
     let mut wanted: Option<String> = None;
 
     for counter in 0..=9999 {
@@ -406,9 +420,11 @@ fn find_identical(source: &str, size: u64, dir: &Path, filename: &str) -> Option
             continue;
         }
         if wanted.is_none() {
-            wanted = Some(hashing::full_hash(source).ok()?);
+            wanted = Some(hashing::full_hash_while(source, |n| watch.read_more(n)).ok()?);
         }
-        if hashing::full_hash(&candidate.to_string_lossy()).ok() == wanted {
+        watch.expect_more(size);
+        let found = hashing::full_hash_while(&candidate.to_string_lossy(), |n| watch.read_more(n));
+        if found.ok() == wanted {
             return Some(candidate);
         }
     }
@@ -451,6 +467,7 @@ fn is_confirmed_duplicate(source: &str, known: &logging::IndexEntry, watch: &Wat
 
     // Older entries, and same-volume moves that renamed without reading the
     // bytes, fall back to hashing the file the index points at.
+    watch.expect_more(std::fs::metadata(&known.path).map(|m| m.len()).unwrap_or(0));
     match hashing::full_hash_while(&known.path, |n| watch.read_more(n)) {
         Ok(other) => source_full == other,
         Err(_) => false,
@@ -1558,5 +1575,31 @@ mod tests {
 
         assert!(build_plan_watched(sources(), &options, &Watch::none()).is_ok());
         assert!(build_plan_watched(sources(), &options, &Watch::new(|_| {}, || true)).is_err());
+    }
+
+    /// The index named a numbered copy that had been removed, so clips were
+    /// copied in again beside the identical original in the same folder.
+    #[test]
+    fn an_identical_clip_in_the_destination_folder_is_not_copied_again() {
+        let dir = tmpdir("ingst_unindexed_copy");
+        let (src, dest) = (dir.join("card"), dir.join("lib"));
+        fs::create_dir_all(&src).unwrap();
+        let clip = write_file(&src, "A001.MP4", b"same bytes");
+        set_mtime(&clip, 1_750_000_000);
+        let opts = options(&dest, true);
+        let build = || build_plan_sync(vec![source(&src, "Cam")], &opts).unwrap();
+
+        let original = PathBuf::from(&build().operations[0].dest_path);
+        fs::create_dir_all(original.parent().unwrap()).unwrap();
+        fs::write(&original, b"same bytes").unwrap();
+        let plan = build();
+        assert_eq!(plan.operations[0].action, "skip");
+        assert_eq!(Path::new(&plan.operations[0].dest_path), original);
+
+        // Same name and size is not enough: different footage is still copied.
+        fs::write(&original, b"other byte").unwrap();
+        let plan = build();
+        assert_eq!(plan.operations[0].action, "copy");
+        assert!(plan.operations[0].dest_path.ends_with("A001_1.MP4"));
     }
 }

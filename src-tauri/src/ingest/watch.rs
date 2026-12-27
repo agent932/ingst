@@ -10,8 +10,9 @@ pub struct PlanProgress {
     /// 0 while reading, when it is not known yet.
     pub files_total: usize,
     pub current_file: String,
-    /// Bytes read so far of a clip being compared in full, otherwise 0.
+    /// Bytes read so far to compare this clip in full, otherwise 0.
     pub bytes_read: u64,
+    /// Bytes there are to read, counting the library's copy if it is needed.
     pub file_size: u64,
 }
 
@@ -64,6 +65,12 @@ impl<'a> Watch<'a> {
             bytes_read,
             file_size,
         });
+    }
+
+    /// The library's copy has to be read as well as the card's. On a network
+    /// drive that can be the slower half, so it must not sit at 100%.
+    pub fn expect_more(&self, bytes: u64) {
+        self.now.borrow_mut().file_size += bytes;
     }
 
     /// Count more of the current file as read. False when the read should stop.
