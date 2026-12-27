@@ -60,6 +60,22 @@ pub fn full_hash_with_progress(
     path: &str,
     progress: Option<&AtomicU64>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    full_hash_while(path, |bytes_read| {
+        if let Some(p) = progress {
+            p.fetch_add(bytes_read, Ordering::Relaxed);
+        }
+        true
+    })
+}
+
+/// SHA-256 of a whole file, calling `on_chunk` with each chunk's length.
+///
+/// Returning false stops the read, which on a card holding hour-long clips is
+/// the difference between stopping now and stopping some minutes from now.
+pub fn full_hash_while(
+    path: &str,
+    mut on_chunk: impl FnMut(u64) -> bool,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let path = Path::new(path);
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
@@ -74,8 +90,8 @@ pub fn full_hash_with_progress(
             break;
         }
         hasher.update(&buffer[..bytes_read]);
-        if let Some(p) = progress {
-            p.fetch_add(bytes_read as u64, Ordering::Relaxed);
+        if !on_chunk(bytes_read as u64) {
+            return Err("stopped before the whole file was read".into());
         }
     }
 

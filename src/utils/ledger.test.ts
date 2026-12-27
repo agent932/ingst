@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { IngestPlan, IngestResult, LeftOutFile, Source } from '../types';
-import { buildCells, buildLedger, findDateOutliers, groupByFolder, initialStates, judge, type FileState } from './ledger';
+import { buildCells, buildLedger, findDateOutliers, groupByFolder, initialStates, judge, withOperation, type FileState } from './ledger';
 
 const card: Source = { path: '/Volumes/CARD', label: 'CARD', isVolume: true };
 const library = '/Volumes/Studio/Media';
@@ -13,6 +13,7 @@ function plan(actions: string[], leftOut: LeftOutFile['reason'][] = []): IngestP
       action,
       size: 10,
       device_name: 'Cam',
+      is_sidecar: false,
     })),
     total_files: actions.filter(a => a !== 'skip').length,
     total_size: 0,
@@ -108,5 +109,14 @@ describe('findDateOutliers', () => {
     expect(findDateOutliers(p, now)).toBeNull();
     p.operations[1].capture_date = '2016-01-01T00:00:00';
     expect(findDateOutliers(p, now)).toMatchObject({ count: 1, all: false, future: false });
+  });
+});
+
+describe('withOperation', () => {
+  it('switches the clips but never moves a sidecar or a duplicate', () => {
+    const p = plan(['copy', 'copy', 'skip']);
+    p.operations[1].is_sidecar = true;
+    expect(withOperation(p, 'move').operations.map(o => o.action)).toEqual(['move', 'copy', 'skip']);
+    expect(withOperation(withOperation(p, 'move'), 'copy')).toEqual(p);
   });
 });

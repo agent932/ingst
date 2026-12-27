@@ -3,6 +3,7 @@ use crate::{
 };
 use crate::ingest::{formats, scanner};
 use crate::ingest::logging;
+use crate::ingest::watch::Watch;
 use crate::utils::hashing;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -10,12 +11,13 @@ use std::path::{Path, PathBuf};
 pub async fn build_plan(
     sources: Vec<SourcePath>,
     options: &IngestOptions,
+    watch: Watch<'static>,
 ) -> Result<IngestPlan, Box<dyn std::error::Error + Send + Sync>> {
     let sources_clone = sources.clone();
     let options_clone = options.clone();
     
     tokio::task::spawn_blocking(move || {
-        build_plan_sync(sources_clone, &options_clone)
+        build_plan_watched(sources_clone, &options_clone, &watch)
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -26,6 +28,15 @@ pub fn build_plan_sync(
     sources: Vec<SourcePath>,
     options: &IngestOptions,
 ) -> Result<IngestPlan, Box<dyn std::error::Error + Send + Sync>> {
+    build_plan_watched(sources, options, &Watch::none())
+}
+
+/// Build a plan, reporting to `watch` and giving up as soon as it says to.
+pub fn build_plan_watched(
+    sources: Vec<SourcePath>,
+    options: &IngestOptions,
+    watch: &Watch,
+) -> Result<IngestPlan, Box<dyn std::error::Error + Send + Sync>> {
     // Each file is paired with the label of the source it came from, so that a
     // file whose own metadata has no device name can fall back to the card or
     // folder it was read from.
@@ -35,7 +46,7 @@ pub fn build_plan_sync(
     let dest_root = Path::new(&options.dest_root);
 
     for source in &sources {
-        let result = scanner::scan_directory_except(source, Some(dest_root))?;
+        let result = scanner::scan_directory_except(source, Some(dest_root), watch)?;
         let source_label = if source.label.trim().is_empty() {
             scanner::get_source_label(&source.path)
         } else {
@@ -84,6 +95,7 @@ pub fn build_plan_sync(
     }
 
     let mut planner = Planner {
+        watch,
         options,
         dest_root,
         forced_date,
@@ -101,7 +113,9 @@ pub fn build_plan_sync(
     };
 
     let mut paired: HashSet<String> = HashSet::new();
-    for (file, source_label) in &all_files {
+    for (index, (file, source_label)) in all_files.iter().enumerate() {
+        watch.check()?;
+        watch.comparing(index, all_files.len(), &file.name, 0, file.size);
         let clip = match planner.add_file(file, source_label) {
             Some(op) => op,
             None => continue,
@@ -122,6 +136,9 @@ pub fn build_plan_sync(
         }
     }
 
+    // A check stopped part-way through its last file must not pass for a plan.
+    watch.check()?;
+
     left_out.retain(|(file, _)| !paired.contains(&file.path));
 
     if options.include_unrecognised {
@@ -130,6 +147,7 @@ pub fn build_plan_sync(
             .partition(|(file, _)| file.reason == LeftOutReason::Unreadable);
         left_out = unreadable;
         for (file, source_label) in wanted {
+            watch.check()?;
             match describe_unrecognised(&file) {
                 Ok(described) => {
                     planner.add_file(&described, &source_label);
@@ -170,6 +188,7 @@ pub fn build_plan_sync(
 
 /// State carried from file to file while a plan is built.
 struct Planner<'a> {
+    watch: &'a Watch<'a>,
     options: &'a IngestOptions,
     dest_root: &'a Path,
     forced_date: Option<String>,
@@ -244,12 +263,20 @@ impl Planner<'_> {
         let existing = hash
             .as_ref()
             .and_then(|h| self.seen_hashes.get(h))
-            .filter(|known| is_confirmed_duplicate(&file.path, known))
+            .filter(|known| is_confirmed_duplicate(&file.path, known, self.watch))
             .map(|known| {
                 self.planned_here
                     .get(&known.path)
                     .cloned()
                     .unwrap_or_else(|| known.path.clone())
+            })
+            // The index only knows what Ingst recorded, and may name a copy that
+            // has since been removed. The same clip can still be sitting in the
+            // folder this one is headed for, and was being copied in beside it.
+            .or_else(|| {
+                hash.as_ref()?;
+                find_identical(&file.path, file.size, &dest_dir, &file.name, self.watch)
+                    .map(|p| p.to_string_lossy().to_string())
             });
 
         let (action, dest_path) = match existing {
@@ -277,6 +304,7 @@ impl Planner<'_> {
             capture_date,
             device_name,
             hash,
+            is_sidecar: false,
         };
         self.operations.push(operation.clone());
         Some(operation)
@@ -300,7 +328,7 @@ impl Planner<'_> {
         };
 
         let existing = if self.options.skip_duplicates {
-            find_identical(&sidecar.path, sidecar.size, dest_dir, &name)
+            find_identical(&sidecar.path, sidecar.size, dest_dir, &name, self.watch)
         } else {
             None
         };
@@ -318,6 +346,7 @@ impl Planner<'_> {
             capture_date: clip.capture_date.clone(),
             device_name: clip.device_name.clone(),
             hash: None,
+            is_sidecar: true,
         });
     }
 
@@ -375,7 +404,13 @@ fn describe_unrecognised(
 
 /// Find a byte-identical copy of `source` already in `dir`, under `filename` or
 /// one of the numbered names `resolve_collision` would have given it.
-fn find_identical(source: &str, size: u64, dir: &Path, filename: &str) -> Option<PathBuf> {
+fn find_identical(
+    source: &str,
+    size: u64,
+    dir: &Path,
+    filename: &str,
+    watch: &Watch,
+) -> Option<PathBuf> {
     let mut wanted: Option<String> = None;
 
     for counter in 0..=9999 {
@@ -385,9 +420,11 @@ fn find_identical(source: &str, size: u64, dir: &Path, filename: &str) -> Option
             continue;
         }
         if wanted.is_none() {
-            wanted = Some(hashing::full_hash(source).ok()?);
+            wanted = Some(hashing::full_hash_while(source, |n| watch.read_more(n)).ok()?);
         }
-        if hashing::full_hash(&candidate.to_string_lossy()).ok() == wanted {
+        watch.expect_more(size);
+        let found = hashing::full_hash_while(&candidate.to_string_lossy(), |n| watch.read_more(n));
+        if found.ok() == wanted {
             return Some(candidate);
         }
     }
@@ -404,7 +441,7 @@ fn find_identical(source: &str, size: u64, dir: &Path, filename: &str) -> Option
 ///
 /// Anything that cannot be confirmed is treated as new: copying a redundant
 /// file wastes space, failing to copy one loses it.
-fn is_confirmed_duplicate(source: &str, known: &logging::IndexEntry) -> bool {
+fn is_confirmed_duplicate(source: &str, known: &logging::IndexEntry, watch: &Watch) -> bool {
     // The index remembers what was copied, not what is still there. A clip
     // deleted from the library since is on this card and nowhere else.
     let still_there = match (std::fs::metadata(&known.path), std::fs::metadata(source)) {
@@ -415,7 +452,7 @@ fn is_confirmed_duplicate(source: &str, known: &logging::IndexEntry) -> bool {
         return false;
     }
 
-    let source_full = match hashing::full_hash(source) {
+    let source_full = match hashing::full_hash_while(source, |n| watch.read_more(n)) {
         Ok(h) => h,
         Err(e) => {
             log::warn!("Could not hash {} to confirm duplicate: {}", source, e);
@@ -430,7 +467,8 @@ fn is_confirmed_duplicate(source: &str, known: &logging::IndexEntry) -> bool {
 
     // Older entries, and same-volume moves that renamed without reading the
     // bytes, fall back to hashing the file the index points at.
-    match hashing::full_hash(&known.path) {
+    watch.expect_more(std::fs::metadata(&known.path).map(|m| m.len()).unwrap_or(0));
+    match hashing::full_hash_while(&known.path, |n| watch.read_more(n)) {
         Ok(other) => source_full == other,
         Err(_) => false,
     }
@@ -1485,5 +1523,83 @@ mod tests {
         let (root, src, options) = setup("ingst_plan_missing_source");
         assert!(build_plan_sync(vec![source(&src.join("gone"), "Cam")], &options).is_err());
         fs::remove_dir_all(&root).ok();
+    }
+
+    /// A card that was ingested before is read in full, so the check has to show
+    /// it is moving within a clip and stop inside one.
+    #[test]
+    fn a_long_check_reports_progress_and_can_be_stopped() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        let dir = tmpdir("ingst_long_check");
+        let (src, lib) = (dir.join("card"), dir.join("lib"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(lib.join(".ingst")).unwrap();
+        let bytes = vec![7u8; 5 * 1024 * 1024];
+        std::fs::write(src.join("A001.MP4"), &bytes).unwrap();
+        let copy = lib.join("A001.MP4");
+        std::fs::write(&copy, &bytes).unwrap();
+
+        let clip = src.join("A001.MP4").to_string_lossy().to_string();
+        let known = logging::IndexEntry {
+            path: copy.to_string_lossy().to_string(),
+            full_hash: hashing::full_hash(&clip).ok(),
+        };
+
+        let seen = Mutex::new(Vec::new());
+        let watch = Watch::new(|p| seen.lock().unwrap().push(p.clone()), || false);
+        watch.comparing(0, 1, "A001.MP4", 0, bytes.len() as u64);
+        assert!(is_confirmed_duplicate(&clip, &known, &watch));
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() > 3, "a big clip must report along the way");
+        assert_eq!(seen.last().unwrap().bytes_read, bytes.len() as u64);
+
+        let chunks = AtomicUsize::new(0);
+        let stopping = Watch::new(
+            |_| { chunks.fetch_add(1, Ordering::SeqCst); },
+            || chunks.load(Ordering::SeqCst) >= 2,
+        );
+        assert!(!is_confirmed_duplicate(&clip, &known, &stopping));
+        assert_eq!(chunks.load(Ordering::SeqCst), 2, "must stop inside the clip, not after it");
+    }
+
+    #[test]
+    fn a_stopped_check_never_passes_for_a_plan() {
+        let dir = tmpdir("ingst_stopped_check");
+        let src = dir.join("card");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("A001.MP4"), b"clip").unwrap();
+        let options = options(&dir.join("lib"), true);
+        let sources = || vec![source(&src, "Cam")];
+
+        assert!(build_plan_watched(sources(), &options, &Watch::none()).is_ok());
+        assert!(build_plan_watched(sources(), &options, &Watch::new(|_| {}, || true)).is_err());
+    }
+
+    /// The index named a numbered copy that had been removed, so clips were
+    /// copied in again beside the identical original in the same folder.
+    #[test]
+    fn an_identical_clip_in_the_destination_folder_is_not_copied_again() {
+        let dir = tmpdir("ingst_unindexed_copy");
+        let (src, dest) = (dir.join("card"), dir.join("lib"));
+        fs::create_dir_all(&src).unwrap();
+        let clip = write_file(&src, "A001.MP4", b"same bytes");
+        set_mtime(&clip, 1_750_000_000);
+        let opts = options(&dest, true);
+        let build = || build_plan_sync(vec![source(&src, "Cam")], &opts).unwrap();
+
+        let original = PathBuf::from(&build().operations[0].dest_path);
+        fs::create_dir_all(original.parent().unwrap()).unwrap();
+        fs::write(&original, b"same bytes").unwrap();
+        let plan = build();
+        assert_eq!(plan.operations[0].action, "skip");
+        assert_eq!(Path::new(&plan.operations[0].dest_path), original);
+
+        // Same name and size is not enough: different footage is still copied.
+        fs::write(&original, b"other byte").unwrap();
+        let plan = build();
+        assert_eq!(plan.operations[0].action, "copy");
+        assert!(plan.operations[0].dest_path.ends_with("A001_1.MP4"));
     }
 }

@@ -7,6 +7,7 @@ import { buildCells, buildLedger, files, findDateOutliers, groupByFolder, isInsi
 import { formatDuration, formatSize, todayLocal } from '../utils/formatters';
 import { getFileName } from '../utils/paths';
 import FileMap from './FileMap';
+import CheckingCard from './CheckingCard';
 import FolderTable from './FolderTable';
 import Modal from './Modal';
 import Segmented from './Segmented';
@@ -19,7 +20,7 @@ const reportError = (e: unknown) => useStore.setState({ error: String(e) });
 export default function Console() {
   const store = useStore();
   const {
-    sources, destination, destInfo, operation, forceDate, plan, isPlanning, fileStates, phase, isPaused,
+    sources, destination, destInfo, operation, forceDate, plan, isPlanning, planProgress, fileStates, phase, isPaused,
     isStopping, progress, bytesPerSecond, result, error,
   } = store;
   const [showSettings, setShowSettings] = useState(false);
@@ -243,16 +244,7 @@ export default function Console() {
         <main className="flex-1 overflow-y-auto p-6">
           <div className="max-w-xl mx-auto pt-8">
             {isPlanning ? (
-              <div role="status">
-                <h2 className="text-xl font-semibold">Checking every file</h2>
-                <p className="mt-1 text-soft">
-                  Reading dates and comparing with your library. A card you have ingested before takes longer,
-                  because each file is compared in full.
-                </p>
-                <div className="mt-5 h-1 overflow-hidden bg-line">
-                  <div className="h-full w-1/3 bg-accent motion-safe:animate-pulse" />
-                </div>
-              </div>
+              <CheckingCard progress={planProgress} />
             ) : sources.length === 0 ? (
               <>
                 <h2 className="mb-4 text-xl font-semibold">What do you want to ingest?</h2>

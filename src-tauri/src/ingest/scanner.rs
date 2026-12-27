@@ -1,4 +1,5 @@
 use crate::ingest::formats::{self, MediaKind};
+use crate::ingest::watch::Watch;
 use crate::{LeftOutFile, LeftOutReason, ScannedFile, SourcePath, SourceScanResult};
 use chrono::{DateTime, Local};
 use std::path::Path;
@@ -50,7 +51,7 @@ fn should_prune(entry: &walkdir::DirEntry, exclusions: &[String]) -> bool {
 }
 
 pub fn scan_directory_sync(source: &SourcePath) -> Result<SourceScanResult, Box<dyn std::error::Error + Send + Sync>> {
-    scan_directory_except(source, None)
+    scan_directory_except(source, None, &Watch::none())
 }
 
 /// Scan `source`, not descending into `skip_dir`.
@@ -60,6 +61,7 @@ pub fn scan_directory_sync(source: &SourcePath) -> Result<SourceScanResult, Box<
 pub fn scan_directory_except(
     source: &SourcePath,
     skip_dir: Option<&Path>,
+    watch: &Watch,
 ) -> Result<SourceScanResult, Box<dyn std::error::Error + Send + Sync>> {
     let path = Path::new(&source.path);
 
@@ -94,6 +96,7 @@ pub fn scan_directory_except(
             !is_library && !should_prune(e, &exclusions)
         })
     {
+        watch.check()?;
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
@@ -185,6 +188,7 @@ pub fn scan_directory_except(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
 
+        watch.reading(files.len(), &file_name);
         let (capture_date, device_name) = crate::ingest::metadata::extract_metadata_sync(
             file_path,
             modified,

@@ -23,6 +23,7 @@ fn main() {
             ingst_lib::commands::scan_source,
             ingst_lib::commands::get_dest_info,
             ingst_lib::commands::build_ingest_plan,
+            ingst_lib::commands::stop_older_plans,
             ingst_lib::commands::execute_ingest,
             ingst_lib::commands::cancel_ingest,
             ingst_lib::commands::pause_ingest,

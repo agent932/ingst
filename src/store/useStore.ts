@@ -1,9 +1,9 @@
 import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { initialStates, type FileState } from '../utils/ledger';
+import { initialStates, withOperation, type FileState } from '../utils/ledger';
 import type {
-  DestInfo, FileEvent, IngestPlan, IngestResult, Operation, ProgressEvent, Settings, Source, Theme,
+  DestInfo, FileEvent, IngestPlan, IngestResult, Operation, PlanProgress, ProgressEvent, Settings, Source, Theme,
 } from '../types';
 
 /** How often buffered per-file events reach the screen. */
@@ -30,6 +30,7 @@ interface StoreState {
 
   plan: IngestPlan | null;
   isPlanning: boolean;
+  planProgress: PlanProgress | null;
   /** One state per entry in `plan.operations`. */
   fileStates: FileState[];
 
@@ -70,7 +71,8 @@ const noRun = {
 export const useStore = create<StoreState>((set, get) => {
   // Every change to the inputs plans again. Only the latest answer counts: a
   // slow scan finishing late must not replace the plan for newer choices.
-  let planRequest = 0;
+  // Counted from the clock so that numbers keep rising if the window reloads.
+  let planRequest = Date.now();
 
   const saveSettings = async () => {
     const { destination, operation, skipDuplicates, theme } = get();
@@ -116,6 +118,7 @@ export const useStore = create<StoreState>((set, get) => {
     includeUnrecognised: false,
     plan: null,
     isPlanning: false,
+    planProgress: null,
     fileStates: [],
     ...noRun,
 
@@ -142,7 +145,13 @@ export const useStore = create<StoreState>((set, get) => {
       void saveSettings();
     },
     setOperation: operation => {
-      change({ operation });
+      const { plan, phase, isPlanning } = get();
+      if (phase === 'ready' && (plan || isPlanning)) {
+        // Checking a card can take as long as copying it, so do not start over.
+        set({ operation, plan: plan && withOperation(plan, operation) });
+      } else {
+        change({ operation });
+      }
       void saveSettings();
     },
     setDestination: destination => {
@@ -161,23 +170,35 @@ export const useStore = create<StoreState>((set, get) => {
       const request = ++planRequest;
       const { sources, destination } = get();
       const isCurrent = () => request === planRequest;
-      set({ plan: null, fileStates: [], destInfo: null, isPlanning: false, ...noRun });
+      set({ plan: null, fileStates: [], destInfo: null, isPlanning: false, planProgress: null, ...noRun });
+
+      let stopListening: (() => void) | undefined;
 
       try {
-        if (!destination) return;
+        // Otherwise the replaced check keeps reading the card alongside this one.
+        await invoke('stop_older_plans', { request });
+        if (!destination || !isCurrent()) return;
         const destInfo = await invoke<DestInfo>('get_dest_info', { path: destination });
         if (!isCurrent()) return;
         set({ destInfo });
 
         if (sources.length === 0) return;
         set({ isPlanning: true });
+        stopListening = await listen<PlanProgress>('plan-progress', e => {
+          if (isCurrent()) set({ planProgress: e.payload });
+        });
+        if (!isCurrent()) return;
         const plan = await invoke<IngestPlan>('build_ingest_plan', {
           sources: sources.map(({ path, label }) => ({ path, label, exclusions: [] })),
           options: options(),
+          request,
         });
-        if (isCurrent()) set({ plan, fileStates: initialStates(plan), isPlanning: false });
+        // Copy or Move may have been switched while the card was being checked.
+        if (isCurrent()) set({ plan: withOperation(plan, get().operation), fileStates: initialStates(plan), isPlanning: false });
       } catch (e) {
         if (isCurrent()) set({ error: String(e), isPlanning: false });
+      } finally {
+        stopListening?.();
       }
     },
 
