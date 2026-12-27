@@ -4,21 +4,27 @@ A polished desktop app that helps creators ingest footage from cameras, SD cards
 
 ## Features
 
-- **Multi-source ingestion**: Add folders, SD cards, or drives as sources
-- **Smart organization**: Organize files by date (YYYY/MM) and device name
-- **Copy or Move**: Choose between copying (keeps originals) or moving (transfers files)
+- **One screen**: Pick a card, check where everything is going, press Copy. Your
+  library is remembered, and cards appear as soon as they are plugged in
+- **A straight answer about the card**: Every file found is drawn as a square
+  that fills in once verified. The screen says "Safe to format" only when all of
+  them are in your library
+- **Nothing left behind silently**: Files Ingst does not recognise, or could not
+  read, are listed, and unrecognised ones can be included with one click
+- **Smart organization**: Files are sorted by date (YYYY/MM) and device name, or
+  under today's date when a camera's clock was wrong
+- **Copy or Move**: Keep the originals, or remove each one after its copy is
+  verified and written to disk
 - **Verified transfers**: Every copy is checksummed against its source and only
   moved into place once it matches, so a file in your library is never a partial
-  or corrupt one
+  or corrupt one. Original modified dates are kept
 - **Duplicate detection**: Files already ingested are skipped, confirmed by
-  whole-file hash rather than a sample
+  whole-file hash, and only while the library copy still exists
 - **Metadata extraction**: Reads EXIF for photos and container metadata for
   video, falling back to camera filename conventions and to the device that
   tagged neighbouring files
 - **Sidecar handling**: `.xmp`, `.srt`, `.lut`, `.xml` and `.edl` companions
-  travel with their clip, keeping its filename
-- **Progress tracking**: Live byte progress, speed, and time estimates, through
-  both the copy and the verification pass
+  travel with their clip, including Sony's `C0001M01.XML`
 - **Detailed logging**: JSON logs saved to your library for auditing
 
 ## Installation
@@ -72,6 +78,10 @@ npm run tauri dev
 
 # Build for production
 npm run tauri build
+
+# Test the interface logic, then the ingest engine
+npm test
+cd src-tauri && cargo test
 ```
 
 ## Project Structure
@@ -79,10 +89,9 @@ npm run tauri build
 ```
 ingst/
 ├── src/                    # React frontend
-│   ├── components/         # UI components
-│   ├── pages/              # Wizard step pages
-│   ├── store/              # Zustand state management
-│   └── utils/              # Formatting and path helpers
+│   ├── components/         # The console and its parts
+│   ├── store/              # State, planning and running an ingest
+│   └── utils/              # File accounting, formatting and path helpers
 ├── src-tauri/              # Rust backend
 │   ├── src/
 │   │   ├── commands.rs     # Tauri commands
@@ -132,9 +141,8 @@ RAW Light).
 **Audio** — `.wav` `.mp3` `.aac` `.m4a` `.flac` `.aif` `.aiff`
 
 Camera proxies and thumbnails (`.lrv`, `.lrf`, `.thm`) are deliberately left on
-the card, as are files the camera did not write. A format missing from this list
-is not copied at all, so if your camera writes something absent here, please open
-an issue — adding one is a single line in
+the card. Any other kind of file is listed as "Not included", with a button to
+include it. If your camera writes a media format absent here, please open an issue — adding one is a single line in
 `src-tauri/src/ingest/formats.rs`.
 
 Capture date and device name are read from EXIF for stills and container tags
@@ -177,7 +185,6 @@ Settings are stored in:
 - Drag and drop folders or cards onto the window
 - Mirror to two destinations at once (working drive + backup)
 - MHL / checksum manifest export for camera-to-post handoff
-- Resume an interrupted ingest, and retry only failed files
 - Per-source device name override
 - Custom folder naming tokens (`{YYYY}/{MM}/{DD}/{device}/{project}`)
 - Per-device rules (GoPro chapters, DJI folders)

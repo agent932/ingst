@@ -17,66 +17,66 @@
 @tailwind utilities;
 
 :root {
+  --ground: 246 248 250;
+  --panel: 255 255 255;
+  --line: 213 220 229;
+  --edge: 128 142 161;
+  --ink: 17 24 39;
+  --soft: 75 87 105;
+  --accent: 15 118 110;
+  --accent-ink: 255 255 255;
+  --warn: 154 74 0;
+  --danger: 180 35 24;
+  --known: 148 163 184;
+  --waiting: 255 255 255;
+
   font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   line-height: 1.5;
-  font-weight: 400;
-  color-scheme: light dark;
+  color-scheme: light;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+}
+
+:root.dark {
+  --ground: 13 17 23;
+  --panel: 19 25 35;
+  --line: 37 45 57;
+  --edge: 74 88 109;
+  --ink: 230 235 242;
+  --soft: 170 182 199;
+  --accent: 45 212 191;
+  --accent-ink: 8 17 15;
+  --warn: 253 186 116;
+  --danger: 248 113 113;
+  --known: 100 116 139;
+  --waiting: 26 34 48;
+
+  color-scheme: dark;
 }
 
 body {
-  margin: 0;
-  min-width: 320px;
-  min-height: 100vh;
+  @apply m-0 bg-ground text-ink text-sm;
 }
 
 #root {
   height: 100vh;
-  display: flex;
-  flex-direction: column;
+}
+
+@layer base {
+  :focus-visible {
+    @apply outline outline-2 outline-offset-2 outline-ink;
+  }
 }
 
 @layer components {
   .btn {
-    @apply px-4 py-2 rounded-md font-medium transition-colors duration-150;
+    @apply min-h-[40px] px-4 border border-edge text-ink transition-colors
+      hover:bg-ink/10 disabled:opacity-50 disabled:pointer-events-none;
   }
-  
+
   .btn-primary {
-    @apply bg-accent text-white hover:bg-accent-hover;
-  }
-  
-  .btn-secondary {
-    @apply bg-gray-100 dark:bg-slate-700 text-gray-700 dark:text-gray-200 hover:bg-gray-200 dark:hover:bg-slate-600;
-  }
-  
-  .btn-ghost {
-    @apply bg-transparent text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-slate-700;
-  }
-  
-  .card {
-    @apply bg-white dark:bg-slate-800 rounded-lg border border-gray-200 dark:border-slate-700 shadow-sm;
-  }
-  
-  .input {
-    @apply w-full px-3 py-2 rounded-md border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-gray-900 dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-accent focus:border-transparent;
-  }
-  
-  .step-item {
-    @apply flex items-center gap-3 px-4 py-3 rounded-lg cursor-pointer transition-colors duration-150;
-  }
-  
-  .step-item-active {
-    @apply bg-accent/10 text-accent dark:text-accent-dark;
-  }
-  
-  .step-item-inactive {
-    @apply text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-slate-800;
-  }
-  
-  .step-item-complete {
-    @apply text-green-600 dark:text-green-400;
+    @apply min-h-[52px] px-4 bg-accent text-accent-ink text-base font-semibold transition-opacity
+      hover:opacity-90 disabled:opacity-40 disabled:pointer-events-none;
   }
 }
