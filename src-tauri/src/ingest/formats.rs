@@ -155,6 +155,13 @@ pub fn lookup(extension: &str) -> Option<&'static MediaFormat> {
     MEDIA_FORMATS.iter().find(|f| f.extension == extension)
 }
 
+/// Low-resolution proxies and thumbnails cameras write beside the real clip.
+/// Deliberately left on the card, and worth telling apart from a file Ingst
+/// simply does not know: losing one of these loses nothing.
+pub fn is_camera_preview(path: &Path) -> bool {
+    matches!(extension_of(path).as_str(), "lrv" | "lrf" | "thm")
+}
+
 /// Classify a path by its extension. `None` means "not a media file".
 pub fn classify(path: &Path) -> Option<&'static MediaFormat> {
     lookup(&extension_of(path))

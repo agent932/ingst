@@ -45,8 +45,6 @@
       "identifier": "fs:allow-stat",
       "allow": [{ "path": "**" }]
     },
-    "shell:default",
-    "shell:allow-open",
     "log:default"
   ]
 }

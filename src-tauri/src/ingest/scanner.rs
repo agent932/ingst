@@ -1,6 +1,6 @@
 use crate::ingest::formats::{self, MediaKind};
-use crate::{ScannedFile, SourcePath, SourceScanResult};
-use chrono::{DateTime, Utc};
+use crate::{LeftOutFile, LeftOutReason, ScannedFile, SourcePath, SourceScanResult};
+use chrono::{DateTime, Local};
 use std::path::Path;
 use std::time::SystemTime;
 use walkdir::WalkDir;
@@ -50,7 +50,23 @@ fn should_prune(entry: &walkdir::DirEntry, exclusions: &[String]) -> bool {
 }
 
 pub fn scan_directory_sync(source: &SourcePath) -> Result<SourceScanResult, Box<dyn std::error::Error + Send + Sync>> {
+    scan_directory_except(source, None)
+}
+
+/// Scan `source`, not descending into `skip_dir`.
+///
+/// The planner passes the library here, so choosing a destination inside the
+/// source does not feed files that were already ingested back in.
+pub fn scan_directory_except(
+    source: &SourcePath,
+    skip_dir: Option<&Path>,
+) -> Result<SourceScanResult, Box<dyn std::error::Error + Send + Sync>> {
     let path = Path::new(&source.path);
+
+    // Without this, a card pulled out before planning scanned as an empty one.
+    std::fs::read_dir(path).map_err(|e| format!("Cannot read {}: {}", source.path, e))?;
+
+    let skip_dir = skip_dir.and_then(|d| d.canonicalize().ok());
 
     // Canonicalize the source root so symlink targets can be safely compared.
     let canonical_root = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -61,6 +77,7 @@ pub fn scan_directory_sync(source: &SourcePath) -> Result<SourceScanResult, Box<
     let mut audio_count = 0;
     let mut other_count = 0;
     let mut total_size: u64 = 0;
+    let mut left_out: Vec<LeftOutFile> = Vec::new();
 
     let exclusions: Vec<String> = source.exclusions.iter()
         .map(|e| e.to_lowercase())
@@ -69,15 +86,37 @@ pub fn scan_directory_sync(source: &SourcePath) -> Result<SourceScanResult, Box<
     for entry in WalkDir::new(path)
         .follow_links(true)
         .into_iter()
-        .filter_entry(|e| !should_prune(e, &exclusions))
-        .filter_map(|e| e.ok())
+        .filter_entry(|e| {
+            let is_library = e.depth() > 0
+                && e.file_type().is_dir()
+                && skip_dir.is_some()
+                && e.path().canonicalize().ok() == skip_dir;
+            !is_library && !should_prune(e, &exclusions)
+        })
     {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                // A folder that cannot be opened hides everything inside it, so
+                // it has to be reported rather than silently passed over.
+                let at = e.path().unwrap_or(path).to_string_lossy().to_string();
+                log::warn!("Could not read {}: {}", at, e);
+                left_out.push(LeftOutFile { path: at, size: 0, reason: LeftOutReason::Unreadable });
+                continue;
+            }
+        };
+
         // Symlink guard: reject any entry whose resolved path escapes the source root.
         if entry.path_is_symlink() {
             match entry.path().canonicalize() {
                 Ok(real_path) if real_path.starts_with(&canonical_root) => {}
                 _ => {
                     log::warn!("Skipping symlink that escapes source root: {:?}", entry.path());
+                    left_out.push(LeftOutFile {
+                        path: entry.path().to_string_lossy().to_string(),
+                        size: 0,
+                        reason: LeftOutReason::Unreadable,
+                    });
                     continue;
                 }
             }
@@ -97,6 +136,15 @@ pub fn scan_directory_sync(source: &SourcePath) -> Result<SourceScanResult, Box<
             Some(f) => f,
             None => {
                 other_count += 1;
+                left_out.push(LeftOutFile {
+                    path: file_path.to_string_lossy().to_string(),
+                    size: entry.metadata().map(|m| m.len()).unwrap_or(0),
+                    reason: if formats::is_camera_preview(file_path) {
+                        LeftOutReason::Preview
+                    } else {
+                        LeftOutReason::Unrecognised
+                    },
+                });
                 continue;
             }
         };
@@ -110,7 +158,14 @@ pub fn scan_directory_sync(source: &SourcePath) -> Result<SourceScanResult, Box<
 
         let metadata = match entry.metadata() {
             Ok(m) => m,
-            Err(_) => continue,
+            Err(_) => {
+                left_out.push(LeftOutFile {
+                    path: file_path.to_string_lossy().to_string(),
+                    size: 0,
+                    reason: LeftOutReason::Unreadable,
+                });
+                continue;
+            }
         };
         let size = metadata.len();
         total_size += size;
@@ -163,6 +218,7 @@ pub fn scan_directory_sync(source: &SourcePath) -> Result<SourceScanResult, Box<
         photo_count,
         audio_count,
         other_count,
+        left_out,
     })
 }
 
@@ -192,7 +248,12 @@ fn get_destination_info_sync(path: &str) -> Result<crate::DestInfo, Box<dyn std:
         }
     };
     
-    let free_space = get_free_space(path).unwrap_or(0);
+    // The library may not exist yet; its nearest existing parent is on the
+    // same volume, and asking about a missing path just fails.
+    let free_space = path
+        .ancestors()
+        .find(|p| p.exists())
+        .and_then(get_free_space);
     
     Ok(crate::DestInfo {
         path: path.to_string_lossy().to_string(),
@@ -202,6 +263,7 @@ fn get_destination_info_sync(path: &str) -> Result<crate::DestInfo, Box<dyn std:
     })
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_variables))]
 fn get_free_space(path: &Path) -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
@@ -267,8 +329,10 @@ fn get_free_space(path: &Path) -> Option<u64> {
     }
 }
 
-fn format_datetime(time: SystemTime) -> String {
-    let datetime: DateTime<Utc> = time.into();
+/// Local wall-clock time, matching EXIF and filename stamps. In UTC, a clip
+/// recorded late on the last evening of a month was filed under the next one.
+pub(crate) fn format_datetime(time: SystemTime) -> String {
+    let datetime: DateTime<Local> = time.into();
     datetime.format("%Y-%m-%dT%H:%M:%S").to_string()
 }
 
