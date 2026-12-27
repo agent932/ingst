@@ -2,7 +2,7 @@
 // card is safe to format, is decided here and nowhere else, so it can be tested
 // without a window.
 
-import type { IngestPlan, IngestResult, LeftOutFile, Source } from '../types';
+import type { IngestPlan, IngestResult, LeftOutFile, Operation, Source } from '../types';
 
 export type FileState =
   | 'known' // already in the library, confirmed byte for byte
@@ -188,4 +188,16 @@ export function findDateOutliers(plan: IngestPlan, now = Date.now()) {
   const oldest = odd.reduce((a, b) => Math.min(a, b));
   const newest = odd.reduce((a, b) => Math.max(a, b));
   return { count: odd.length, all: odd.length === dated.length, oldest, newest, future: newest > now };
+}
+
+/**
+ * The same plan, copying or moving instead. Where files go does not depend on
+ * which, so switching never needs the card to be read again.
+ */
+export function withOperation(plan: IngestPlan, operation: Operation): IngestPlan {
+  return {
+    ...plan,
+    operations: plan.operations.map(op =>
+      op.action === 'skip' || op.is_sidecar ? op : { ...op, action: operation }),
+  };
 }

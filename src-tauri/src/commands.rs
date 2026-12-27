@@ -1,9 +1,15 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
-use tauri::AppHandle;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+use crate::ingest::watch::Watch;
 
 static CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
 static PAUSE_FLAG: AtomicBool = AtomicBool::new(false);
+/// Newest plan the interface has asked for. Any older one still running stops.
+static LATEST_PLAN: AtomicU64 = AtomicU64::new(0);
+
+const PLAN_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourcePath {
@@ -99,6 +105,8 @@ pub struct IngestOperation {
     pub capture_date: Option<String>,
     pub device_name: String,
     pub hash: Option<String>,
+    /// A companion file, copied even when its clip is moved.
+    pub is_sidecar: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,11 +191,31 @@ pub async fn get_dest_info(path: String) -> Result<DestInfo, String> {
 
 #[tauri::command]
 pub async fn build_ingest_plan(
+    app: AppHandle,
     sources: Vec<SourcePath>,
     options: IngestOptions,
+    request: u64,
 ) -> Result<IngestPlan, String> {
     log::info!("Building ingest plan for {} sources", sources.len());
-    crate::ingest::plan::build_plan(sources, &options).await.map_err(|e| e.to_string())
+    LATEST_PLAN.fetch_max(request, Ordering::SeqCst);
+
+    let last_sent = std::cell::Cell::new(None::<std::time::Instant>);
+    let watch = Watch::new(
+        move |progress| {
+            if last_sent.get().map_or(true, |at| at.elapsed() >= PLAN_PROGRESS_INTERVAL) {
+                last_sent.set(Some(std::time::Instant::now()));
+                app.emit("plan-progress", progress).ok();
+            }
+        },
+        move || LATEST_PLAN.load(Ordering::SeqCst) > request,
+    );
+    crate::ingest::plan::build_plan(sources, &options, watch).await.map_err(|e| e.to_string())
+}
+
+/// Stop every check asked for before `request`.
+#[tauri::command]
+pub fn stop_older_plans(request: u64) {
+    LATEST_PLAN.fetch_max(request, Ordering::SeqCst);
 }
 
 #[tauri::command]

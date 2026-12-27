@@ -13,6 +13,10 @@ mostly an Insta360 Luna Ultra card.
   safe to format. Unrecognised and unreadable files are listed rather than
   silently passed over, and unrecognised ones can be included.
 - **An ingest that will not fit is stopped before it starts.**
+- **Checking a card shows its progress**, file by file and inside large clips.
+  A card that was ingested before is read in full, which looked like a freeze.
+- **Changing an option stops the check it replaces**, and switching between Copy
+  and Move no longer repeats the check at all.
 
 ### Fixed — data loss
 

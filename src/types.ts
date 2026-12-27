@@ -35,6 +35,8 @@ export interface IngestOperation {
   capture_date?: string | null;
   device_name: string;
   hash?: string | null;
+  /** A companion file, copied even when its clip is moved. */
+  is_sidecar: boolean;
 }
 
 export interface LeftOutFile {
@@ -49,6 +51,18 @@ export interface IngestPlan {
   total_size: number;
   duplicate_count: number;
   left_out: LeftOutFile[];
+}
+
+export interface PlanProgress {
+  /** Walking the card, then comparing what was found with the library. */
+  phase: 'reading' | 'comparing';
+  files_done: number;
+  /** 0 while reading, when it is not known yet. */
+  files_total: number;
+  current_file: string;
+  /** Bytes read so far of a clip being compared in full, otherwise 0. */
+  bytes_read: number;
+  file_size: number;
 }
 
 export interface ProgressEvent {

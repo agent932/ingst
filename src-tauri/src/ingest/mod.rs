@@ -5,3 +5,4 @@ pub mod metadata;
 pub mod plan;
 pub mod executor;
 pub mod logging;
+pub mod watch;
